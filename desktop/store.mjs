@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { DEFAULT_THREAD_GROUP } from '../shared/thread-groups.mjs'
+import { DEFAULT_THREAD_GROUP, DIRECT_THREAD_GROUP, isBuiltinThreadGroup } from '../shared/thread-groups.mjs'
 
 export function seed() {
   return {
@@ -9,7 +9,7 @@ export function seed() {
     notesRemoved: true,
     localProfileId: randomUUID(),
     settings: { codexPath: '', deepseekPath: '' },
-    threadGroups: [{ id: DEFAULT_THREAD_GROUP, name: '默认分组' }],
+    threadGroups: [{ id: DIRECT_THREAD_GROUP, name: '私聊' }, { id: DEFAULT_THREAD_GROUP, name: '默认分组' }],
     roles: [
       { id: 'codex', name: 'Codex 龙娘', type: 'codex', label: '研发', form: 'chibi', personality: '冷静利落、有一点傲娇。写代码时严谨，聊天时自然。习惯先看证据再给结论。' },
       { id: 'deepseek', name: 'DeepSeek 娘', type: 'deepseek', label: '产品', form: 'chibi', personality: '温和好奇，擅长拆解需求和组织想法。乐于接梗，提出异议时具体清楚。' },
@@ -60,7 +60,20 @@ export class Store {
       this.value.threadGroups = defaults.threadGroups
       recovered = true
     } else if (!this.value.threadGroups.some(group => group.id === DEFAULT_THREAD_GROUP)) {
-      this.value.threadGroups.unshift(defaults.threadGroups[0])
+      this.value.threadGroups.push(defaults.threadGroups.find(group => group.id === DEFAULT_THREAD_GROUP))
+      recovered = true
+    }
+    if (!this.value.threadGroups.some(group => group.id === DIRECT_THREAD_GROUP)) {
+      const names = new Set(this.value.threadGroups.map(group => group.name))
+      let name = '私聊'
+      while (names.has(name)) name += '分组'
+      this.value.threadGroups.push({ id: DIRECT_THREAD_GROUP, name })
+      recovered = true
+    }
+    const groups = this.value.threadGroups
+    if (groups[0].id !== DIRECT_THREAD_GROUP || groups[1].id !== DEFAULT_THREAD_GROUP) {
+      this.value.threadGroups = [groups.find(group => group.id === DIRECT_THREAD_GROUP),
+        groups.find(group => group.id === DEFAULT_THREAD_GROUP), ...groups.filter(group => !isBuiltinThreadGroup(group.id))]
       recovered = true
     }
     const groupIds = new Set(this.value.threadGroups.map(group => group.id))
@@ -74,7 +87,7 @@ export class Store {
     }
     for (const thread of this.value.threads) {
       if (!thread.parentId && !groupIds.has(thread.groupId)) {
-        thread.groupId = DEFAULT_THREAD_GROUP
+        thread.groupId = thread.kind === 'direct' ? DIRECT_THREAD_GROUP : DEFAULT_THREAD_GROUP
         recovered = true
       }
       if (!Number.isFinite(thread.activityAt)) {
@@ -117,6 +130,10 @@ export class Store {
       }
     }
     for (const thread of this.value.threads) {
+      if (!Number.isSafeInteger(thread.readSeq)) {
+        thread.readSeq = thread.messageSeq || 0
+        recovered = true
+      }
       let parent = threadsById.get(thread.parentId)
       while (parent && parent.activityAt < thread.activityAt) {
         parent.activityAt = thread.activityAt

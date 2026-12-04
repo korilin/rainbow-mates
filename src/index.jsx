@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { fileIcon } from './file-icon.jsx'
 import { ContentMarkdown, ContentPanel, GeneratedMedia, contentKey, workspaceTabId } from './content.jsx'
@@ -11,7 +11,7 @@ import {
 import '@fontsource-variable/nunito'
 import { productName } from '../package.json'
 import { findMentions } from '../shared/mentions.mjs'
-import { DEFAULT_THREAD_GROUP } from '../shared/thread-groups.mjs'
+import { DIRECT_THREAD_GROUP, isBuiltinThreadGroup } from '../shared/thread-groups.mjs'
 import { workspaceFileDrag } from '../shared/file-drop.mjs'
 import { appTheme } from '../shared/theme.mjs'
 import { mediaType, referenceImageURL } from '../shared/content-links.mjs'
@@ -24,6 +24,7 @@ document.documentElement.dataset.theme = initialTheme
 const runtimeLabel = { codex: 'Codex', deepseek: 'DeepSeek' }
 const roomIcons = { ideas: Lightbulb, code: CodeXml, reply: Reply }
 const threadDragType = 'application/x-rainbow-thread-id'
+const groupDragType = 'application/x-rainbow-group-id'
 const byActivity = (a, b) => b.activityAt - a.activityAt
 const appIcon = './app-icon.png'
 const art = (type, form = 'chibi') => './art/' + type + '-' + form + '.png'
@@ -55,6 +56,63 @@ function UserAvatar({ user, size }) {
 function Avatar({ role, user, size = '' }) {
   if (!role) return <UserAvatar user={user} size={size} />
   return <span className={'avatar ' + role.type + ' ' + role.form + ' ' + size}><img src={art(role.type, role.form)} alt="" /></span>
+}
+
+function MemberCard({ card, role, close, onMessage }) {
+  const ref = useRef(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useLayoutEffect(() => {
+    const element = ref.current
+    const place = () => {
+      const anchor = card.trigger.getBoundingClientRect()
+      const { width, height } = element.getBoundingClientRect()
+      element.style.left = Math.max(8, Math.min(anchor.left, innerWidth - width - 8)) + 'px'
+      const below = anchor.bottom + 8
+      element.style.top = Math.max(8, Math.min(below + height <= innerHeight ? below : anchor.top - height - 8, innerHeight - height - 8)) + 'px'
+    }
+    place()
+    element.querySelector('button')?.focus({ preventScroll: true })
+    const outside = event => {
+      if (element.contains(event.target)) return
+      if (event.type === 'pointerdown' && event.button === 0 && card.trigger.contains(event.target)) return
+      close()
+    }
+    const escape = event => { if (event.key === 'Escape') { close(); card.trigger.focus() } }
+    document.addEventListener('pointerdown', outside, true)
+    document.addEventListener('contextmenu', outside, true)
+    document.addEventListener('keydown', escape)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      document.removeEventListener('pointerdown', outside, true)
+      document.removeEventListener('contextmenu', outside, true)
+      document.removeEventListener('keydown', escape)
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [card, close])
+  return <section ref={ref} className="member-profile" role="dialog" aria-label={role.name + ' 的资料'}>
+    <div className={'member-profile-art ' + role.type}><img src={art(role.type, role.form)} alt="" /></div>
+    <div className="member-profile-info">
+      <IconButton className="member-profile-close" icon={X} label="关闭资料卡" onClick={close} />
+      <strong>{role.name}</strong><span>{role.label}</span><RoleStatus role={role} />
+      {role.personality && <p>{role.personality}</p>}
+      {error && <span role="alert">{error}</span>}
+      <button className="primary-button" disabled={busy} onClick={async () => {
+        if (busy) return
+        setBusy(true)
+        try { await onMessage(role.id); close() }
+        catch (failure) { setError(errorText(failure)); setBusy(false) }
+      }}><Send size={15} />发消息</button>
+    </div>
+  </section>
+}
+
+function MemberAvatar({ role, onMember, onMemberMenu, size = '' }) {
+  return <button type="button" className="member-avatar-button" aria-label={'查看 ' + role.name + ' 的资料'}
+    aria-haspopup="menu" onClick={event => onMember(event.currentTarget, role)}
+    onContextMenu={event => onMemberMenu(event, role)}><Avatar role={role} size={size} /></button>
 }
 
 function IconButton({ icon: Icon, label, onClick, className = '', disabled = false, ...rest }) {
@@ -311,12 +369,12 @@ function RoleChoices({ roles, roleIds, onChange }) {
   </div>
 }
 
-function ThreadDialog({ roles, defaultDirectory, computerAvailable, close, onSaved }) {
+function ThreadDialog({ roles, groupId, defaultDirectory, computerAvailable, close, onSaved }) {
   const [data, setData] = useState({ name: '', description: '', cwd: '', roleIds: roles.map(role => role.id), writeAccess: false, autoHandoff: true })
   const { error, busy, save, setError } = useSave(onSaved)
   const update = (name, value) => setData(prev => ({ ...prev, [name]: value }))
   return <Dialog title="新建会话" close={close}>
-    <form className="stack" onSubmit={event => save(event, 'room', data)}>
+    <form className="stack" onSubmit={event => save(event, 'room', { ...data, groupId })}>
       <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} computerAvailable={computerAvailable} onError={setError} />
       <fieldset>
         <legend>会话成员</legend>
@@ -433,7 +491,7 @@ function BranchLinks({ parentId, threads, selectedId, select, openMenu, depth = 
     <React.Fragment key={thread.id}>
       <button className={'room-link branch-link ' + (selectedId === thread.id ? 'current-branch' : '')}
         style={{ '--branch-indent': Math.min(depth, 4) * 10 + 'px' }} onClick={() => select(thread.id)} onContextMenu={event => openMenu(event, thread)}
-        aria-current={selectedId === thread.id ? 'page' : undefined}><Reply size={14} /><span>{thread.name}</span></button>
+        aria-current={selectedId === thread.id ? 'page' : undefined}><Reply size={14} /><span>{thread.name}</span>{thread.unread && <i className="unread-dot" aria-label="有未读消息" />}</button>
       <BranchLinks parentId={thread.id} threads={threads} selectedId={selectedId} select={select} openMenu={openMenu} depth={depth + 1} />
     </React.Fragment>)
 }
@@ -451,7 +509,20 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
     close()
   }
   const clearDrag = () => { drag.current = null; setDropGroup(null) }
-  const droppable = (event, groupId) => drag.current && drag.current.groupId !== groupId && event.dataTransfer.types.includes(threadDragType)
+  const hasUnread = thread => thread.unread || state.threads.some(child => child.parentId === thread.id && hasUnread(child))
+  function dropPosition(event, groupId) {
+    const source = drag.current
+    if (!source || source.groupId === groupId || source.groupId === DIRECT_THREAD_GROUP || groupId === DIRECT_THREAD_GROUP) return null
+    if (source.type === threadDragType && event.dataTransfer.types.includes(threadDragType)) return 'inside'
+    if (source.type !== groupDragType || isBuiltinThreadGroup(groupId) || !event.dataTransfer.types.includes(groupDragType)) return null
+    const header = event.currentTarget.firstElementChild.getBoundingClientRect()
+    return event.clientY < header.top + header.height / 2 ? 'before' : 'after'
+  }
+  function startDrag(event, type, id, groupId) {
+    drag.current = { type, id, groupId }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(type, id)
+  }
   return <aside className="sidebar">
     <section className="sidebar-top">
       <div className="workspace-title">
@@ -470,44 +541,51 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
           const threads = state.threads.filter(thread => !thread.parentId && thread.groupId === group.id).sort(byActivity)
           const FolderIcon = group.collapsed ? Folder : FolderOpen
           const listId = 'group-threads-' + group.id
-          return <section key={group.id} aria-label={group.name} className={'thread-group' + (dropGroup === group.id ? ' drop-target' : '')}
+          const fixed = isBuiltinThreadGroup(group.id)
+          const drop = dropGroup?.id === group.id ? dropGroup.position : null
+          return <section key={group.id} aria-label={group.name} className="thread-group" data-drop={drop || undefined}
             onDragOver={event => {
-              if (!droppable(event, group.id)) return
+              const position = dropPosition(event, group.id)
+              if (!position) return
               event.preventDefault()
               event.dataTransfer.dropEffect = 'move'
-              setDropGroup(group.id)
+              setDropGroup(current => current?.id === group.id && current.position === position ? current : { id: group.id, position })
             }}
             onDragLeave={event => {
-              if (!event.currentTarget.contains(event.relatedTarget)) setDropGroup(current => current === group.id ? null : current)
+              if (!event.currentTarget.contains(event.relatedTarget)) setDropGroup(current => current?.id === group.id ? null : current)
             }}
             onDrop={event => {
-              if (!droppable(event, group.id)) return
+              const position = dropPosition(event, group.id)
+              if (!position) return
               event.preventDefault()
-              const threadId = event.dataTransfer.getData(threadDragType)
-              if (threadId === drag.current.id) void sidebarAction(() => api.run('moveThread', { threadId, groupId: group.id }))
+              const { type, id } = drag.current
               clearDrag()
+              if (event.dataTransfer.getData(type) !== id) return
+              if (position === 'inside') void sidebarAction(() => api.run('moveThread', { threadId: id, groupId: group.id }))
+              else void sidebarAction(() => api.run('reorderThreadGroup', { groupId: id, targetGroupId: group.id, position }))
             }}>
-            <div className="thread-group-header" onContextMenu={group.id === DEFAULT_THREAD_GROUP ? undefined : event => openMenu(event, group, 'group')}>
+            <div className="thread-group-header" onContextMenu={event => openMenu(event, group, 'group')}>
               <button className="thread-group-toggle" type="button" aria-expanded={!group.collapsed} aria-controls={listId}
+                draggable={!fixed} onDragStart={fixed ? undefined : event => startDrag(event, groupDragType, group.id, group.id)} onDragEnd={clearDrag}
                 onClick={() => sidebarAction(() => api.run('collapseThreadGroup', { groupId: group.id, collapsed: !group.collapsed }))}>
-                <FolderIcon className="folder-icon" size={16} aria-hidden="true" /><span>{group.name}</span><ChevronRight className="group-chevron" size={13} aria-hidden="true" />
+                <FolderIcon className="folder-icon" size={16} aria-hidden="true" /><span>{group.name}</span>{threads.some(hasUnread) && <i className="unread-dot" aria-label="有未读消息" />}<ChevronRight className="group-chevron" size={13} aria-hidden="true" />
               </button>
-              {group.id !== DEFAULT_THREAD_GROUP && <IconButton className="thread-group-menu" icon={Ellipsis} label={'管理分组 ' + group.name}
+              {group.id !== DIRECT_THREAD_GROUP && <IconButton className="thread-group-action" icon={Plus} label={'在「' + group.name + '」中新建会话'}
+                onClick={() => { show({ type: 'room', groupId: group.id }); close() }} />}
+              {!fixed && <IconButton className="thread-group-action" icon={Ellipsis} label={'管理分组 ' + group.name}
                 aria-haspopup="menu" onClick={event => openMenu(event, group, 'group')} />}
             </div>
             <div className="thread-group-list" id={listId} hidden={Boolean(group.collapsed)}>
-              {!threads.length && <div className="thread-group-empty">暂无会话</div>}
               {threads.map(thread => {
                 const selected = page === 'chat' && root?.id === thread.id
                 return <div key={thread.id}>
                   <button className={'room-link ' + (selected ? 'selected' : '')} onClick={() => select(thread.id)} onContextMenu={event => openMenu(event, thread)}
                     aria-current={page === 'chat' && room?.id === thread.id ? 'page' : undefined}
-                    draggable onDragStart={event => {
-                      drag.current = { id: thread.id, groupId: group.id }
-                      event.dataTransfer.effectAllowed = 'move'
-                      event.dataTransfer.setData(threadDragType, thread.id)
-                    }} onDragEnd={clearDrag}>
-                    <span>{thread.name}</span>{selected && <span className="nav-dot" />}
+                    draggable={thread.kind !== 'direct'} onDragStart={event => startDrag(event, threadDragType, thread.id, group.id)} onDragEnd={clearDrag}>
+                    <span className="room-link-text"><span>{thread.name}</span>{thread.messages.findLast(message => message.text && (!message.author || message.status === 'done')) && (() => {
+                      const last = thread.messages.findLast(message => message.text && (!message.author || message.status === 'done'))
+                      return <small>{last.author ? byId(state.roles, last.author.id)?.name || last.author.name : state.settings.profile?.name || '你'}：{last.text.replace(/\s+/g, ' ')}</small>
+                    })()}</span>{hasUnread(thread) ? <i className="unread-dot" aria-label="有未读消息" /> : selected && <span className="nav-dot" />}
                   </button>
                   {selected && <BranchLinks parentId={thread.id} threads={state.threads} selectedId={room.id} select={select} openMenu={openMenu} />}
                 </div>
@@ -516,7 +594,6 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
           </section>
         })}
       </nav>
-      <button className="ghost-new" onClick={() => { show({ type: 'room' }); close() }}><Plus size={16} />新建会话</button>
     </div>
     <button className="runtime-link" onClick={() => { show({ type: 'settings' }); close() }}>
       <span className="runtime-icon"><Monitor size={17} /></span>
@@ -526,7 +603,14 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
   </aside>
 }
 
-function SidebarContextMenu({ menu, close, choose, canMove }) {
+function contextMenuAnchor(event) {
+  const trigger = event.currentTarget
+  const rect = trigger.getBoundingClientRect()
+  const fromPointer = event.type === 'contextmenu' && (event.clientX || event.clientY)
+  return { trigger, x: fromPointer ? event.clientX : rect.left, y: fromPointer ? event.clientY : rect.bottom + 4 }
+}
+
+function ContextMenu({ menu, close, label, children }) {
   const ref = useRef(null)
   useLayoutEffect(() => {
     const element = ref.current
@@ -538,8 +622,7 @@ function SidebarContextMenu({ menu, close, choose, canMove }) {
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
   }, [menu, close])
-  const group = menu.kind === 'group'
-  return <div className="pop-menu thread-menu" role="menu" aria-label={group ? '分组操作' : '会话操作'} ref={ref} onKeyDown={event => {
+  return <div className="pop-menu context-menu" role="menu" aria-label={label} ref={ref} onKeyDown={event => {
     if (event.key === 'Escape') {
       event.preventDefault()
       close()
@@ -552,8 +635,13 @@ function SidebarContextMenu({ menu, close, choose, canMove }) {
       buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length]?.focus()
     }
     if (event.key === 'Tab') close()
-  }}>
-    <button type="button" role="menuitem" onClick={() => choose(group ? 'renameGroup' : 'renameThread')}><PencilLine size={15} />重命名</button>
+  }}>{children}</div>
+}
+
+function SidebarContextMenu({ menu, close, choose, canMove, direct }) {
+  const group = menu.kind === 'group'
+  return <ContextMenu menu={menu} close={close} label={group ? '分组操作' : '会话操作'}>
+    {(!group || !isBuiltinThreadGroup(menu.id)) && <button type="button" role="menuitem" onClick={() => choose(group ? 'renameGroup' : 'renameThread')}><PencilLine size={15} />重命名</button>}
     {!group && <>
       <button type="button" role="menuitem" onClick={() => choose('sessionSettings')}><Settings size={15} />会话设置</button>
       {canMove && <button type="button" role="menuitem" onClick={() => choose('moveThread')}><FolderInput size={15} />移动到分组</button>}
@@ -561,9 +649,9 @@ function SidebarContextMenu({ menu, close, choose, canMove }) {
         onClick={() => choose('copyThreadId')}><Copy size={15} /><span>复制会话 ID</span><code>{menu.id}</code></button>
       <button type="button" role="menuitem" onClick={() => choose('exportThread')}><Download size={15} />导出会话</button>
     </>}
-    <button type="button" role="menuitem" className="delete-action" onClick={() => choose(group ? 'deleteGroup' : 'deleteThread')}>
-      <Trash2 size={15} />{group ? '移除分组' : '删除'}</button>
-  </div>
+    {!(group ? isBuiltinThreadGroup(menu.id) : direct) && <button type="button" role="menuitem" className="delete-action" onClick={() => choose(group ? 'deleteGroup' : 'deleteThread')}>
+      <Trash2 size={15} />{group ? '移除分组' : '删除'}</button>}
+  </ContextMenu>
 }
 
 function Hero({ thread, roles, onPrompt }) {
@@ -623,7 +711,7 @@ function QuoteContent({ message, roles, user }) {
   return <span className="quote-content"><strong>{name}</strong><span>{message.text.replace(/\s+/g, ' ').slice(0, 180)}</span></span>
 }
 
-function Message({ message, draft, thread, roles, user, onReply, onInvite, onView, onConversation }) {
+function Message({ message, draft, thread, roles, user, onReply, onInvite, onView, onConversation, onMember, onMemberMenu }) {
   const [show, toggle] = useState(false)
   const { author, status } = message
   const working = status === 'running' || status === 'queued'
@@ -633,7 +721,7 @@ function Message({ message, draft, thread, roles, user, onReply, onInvite, onVie
   const currentModel = currentRole?.modelInfo
   const canAct = !working && !error
   const receivers = (message.targetIds || []).map(id => byId(roles, id)?.name).filter(Boolean)
-  const assignable = thread.roleIds.filter(id => id !== author?.id).map(id => byId(roles, id)).filter(Boolean)
+  const assignable = (thread.kind === 'direct' ? [] : thread.roleIds).filter(id => id !== author?.id).map(id => byId(roles, id)).filter(Boolean)
   const handoff = byId(roles, message.handoffTo)
   const associatedTaskId = message.taskId || message.taskThreadId || (!message.handoffFrom && message.relatedTaskId)
   const task = author && canAct && associatedTaskId && byId(thread.tasks || [], associatedTaskId)
@@ -641,7 +729,7 @@ function Message({ message, draft, thread, roles, user, onReply, onInvite, onVie
   const quoted = message.replyToId && byId(thread.messages, message.replyToId)
   const attachedReferences = (message.references || []).filter(item => !message.inlineReferences?.some(span => span.id === item.id))
   return <article id={'message-' + message.id} className={'message ' + (author?.type || 'human') + (error ? ' message-error' : '')}>
-    <Avatar role={displayRole} user={user} />
+    {currentRole ? <MemberAvatar role={currentRole} onMember={onMember} onMemberMenu={onMemberMenu} /> : <Avatar role={displayRole} user={user} />}
     <div className="message-body">
       <div className="message-meta"><strong>{displayRole ? displayRole.name : user?.name || '你'}</strong>
         {currentRole ? <ModelBadge type={currentRole.type} model={currentModel?.id || '待选择模型'} name={currentModel?.label}
@@ -798,12 +886,14 @@ function ReferencePicker({ groups, active, id, query, onQuery, onChoose, onClose
   </div>
 }
 
-function Composer({ thread, roles, threads, user, fill, error, command, task, clearTask, quote, clearQuote, attachment, onAttachmentHandled }) {
+function Composer({ thread, roles, threads, user, fill, error, command, task, clearTask, quote, clearQuote, attachment, onAttachmentHandled, composerRef }) {
   const [text, setText] = useState('')
   const [caret, setCaret] = useState(0)
   const [dismissed, setDismissed] = useState(null)
   const [inlineReferences, setInlineReferences] = useState([])
   const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
+  const pendingSend = useRef(null)
   const [references, setReferences] = useState([])
   const attached = useRef([])
   const [referenceMenu, setReferenceMenu] = useState(false)
@@ -899,6 +989,10 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
     requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(position, position) })
   }
 
+  useImperativeHandle(composerRef, () => ({
+    mention: name => replaceDraft('@' + name + ' '),
+  }))
+
   function setAttached(items) {
     attached.current = items
     setReferences(items)
@@ -986,12 +1080,17 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
 
   async function send(event) {
     event?.preventDefault()
-    if (sending || !text.trim()) return
+    if (sendingRef.current || !text.trim()) return
+    sendingRef.current = true
     setSending(true)
     try {
       const draft = referencesForSend(text, inlineReferences)
-      if (await command('send', { threadId: thread.id, taskId: task?.id, replyToId: quote?.id, ...draft,
+      const payload = { taskId: task?.id, replyToId: quote?.id, ...draft, referenceIds: references.map(item => item.id) }
+      const signature = JSON.stringify(payload)
+      if (pendingSend.current?.signature !== signature) pendingSend.current = { signature, id: crypto.randomUUID() }
+      if (await command('send', { clientMessageId: pendingSend.current.id, threadId: thread.id, taskId: task?.id, replyToId: quote?.id, ...draft,
         ...(references.length ? { referenceIds: references.map(item => item.id) } : {}) })) {
+        pendingSend.current = null
         setText('')
         setCaret(0)
         setDismissed(null)
@@ -1002,7 +1101,7 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
         if (quote) clearQuote(quote.id)
         ref.current?.focus()
       }
-    } finally { setSending(false) }
+    } finally { sendingRef.current = false; setSending(false) }
   }
   return <div className="composer-area">
     {(error || referenceError) && <div role="alert" className="composer-error"><CircleAlert size={15} />{error || referenceError}</div>}
@@ -1080,19 +1179,19 @@ function SessionSettings({ thread, defaultDirectory, computerAvailable, close })
   </Dialog>
 }
 
-function MembersPanel({ thread, roles, show, onView, open }) {
+function MembersPanel({ thread, roles, show, onView, open, onMember }) {
   return <div className="members-shell" inert={!open}>
     <aside id="members-panel" className="members-panel" aria-label="会话成员">
-      <button type="button" className="secondary-button add-member" onClick={() => show({ type: 'threadRoles', threadId: thread.id })}>
+      {thread.kind !== 'direct' && <button type="button" className="secondary-button add-member" onClick={() => show({ type: 'threadRoles', threadId: thread.id })}>
         <Plus size={15} />添加成员
-      </button>
+      </button>}
       <div className="settings-characters">
         {roles.map(role => {
           const model = role.modelInfo
           const configured = model && !model.unavailable && !model.needsEffort
           return <div className="member-tile" key={role.id}>
             <button className={'character-card ' + role.type}
-              onClick={() => onView({ kind: 'member', memberId: role.id, name: role.name })} aria-label={'查看 ' + role.name + ' 的任务'}>
+              onClick={event => onMember(event.currentTarget, role)} aria-label={'查看 ' + role.name + ' 的资料'}>
               <div className="card-halo" aria-hidden="true" />
               <div className="character-info"><RuntimeBadge role={role} /><strong>{role.name}</strong><span>{role.label}</span>
                 <span className="character-model" title={model?.id}>{model?.unavailable ? '所选模型不可用' : model?.label || '待选择模型'}</span>
@@ -1134,10 +1233,13 @@ function RoleLibrary({ roles, show }) {
 }
 
 function Chat({ state, thread, command, drafts, error, membersOpen, contentOpen, toggleMembers, toggleContent, onView,
-  attachment, onAttachmentHandled, onAttach, taskId, onTask }) {
+  attachment, onAttachmentHandled, onAttach, taskId, onTask, onMember }) {
   const [fill, setFill] = useState(null)
   const [replyToId, setReplyToId] = useState(null)
   const [atBottom, setAtBottom] = useState(true)
+  const [memberMenu, setMemberMenu] = useState(null)
+  const closeMemberMenu = useCallback(() => setMemberMenu(null), [])
+  const composer = useRef(null)
   const list = useRef(null)
   const stick = useRef(true)
   const memberCountId = useId()
@@ -1147,6 +1249,18 @@ function Chat({ state, thread, command, drafts, error, membersOpen, contentOpen,
   const user = state.settings.profile
   const HeadingIcon = roomIcons[thread.kind]
   const parent = byId(state.threads, thread.parentId)
+  let root = thread
+  while (root.parentId) {
+    const ancestor = byId(state.threads, root.parentId)
+    if (!ancestor) break
+    root = ancestor
+  }
+  const menuRole = byId(state.roles, memberMenu?.roleId)
+  const canMention = menuRole && root.kind !== 'direct' && thread.roleIds.includes(menuRole.id)
+  const openMemberMenu = (event, role) => {
+    event.preventDefault()
+    setMemberMenu({ roleId: role.id, ...contextMenuAnchor(event) })
+  }
   const anchor = parent?.messages.find(message => message.id === thread.anchorMessageId)
   const anchorName = anchor && !anchor.author ? user?.name || '你' : byId(state.roles, anchor?.author?.id)?.name || thread.anchor?.name
   const moveToBottom = () => {
@@ -1173,14 +1287,13 @@ function Chat({ state, thread, command, drafts, error, membersOpen, contentOpen,
         : HeadingIcon && <div className="room-icon"><HeadingIcon size={21} /></div>}
       <div className="chat-title">
         <h1>{thread.name}</h1>
-        <button type="button" className="avatar-group" aria-label="查看会话成员" aria-describedby={memberCountId}
-          aria-expanded={membersOpen} onClick={toggleMembers} aria-controls="members-panel">
-          <span className="avatar-stack" aria-hidden="true">
-            {roles.slice(0, 5).map(role => <Avatar key={role.id} role={role} size="tiny" />)}
-            {!roles.length && <UsersRound size={15} />}
+        <div className="avatar-group">
+          <span className="avatar-stack">
+            {roles.slice(0, 5).map(role => <MemberAvatar key={role.id} role={role} size="tiny" onMember={onMember} onMemberMenu={openMemberMenu} />)}
           </span>
-          <span className="member-count" id={memberCountId}>{roles.length} 位成员</span>
-        </button>
+          <button type="button" className="member-count" id={memberCountId} aria-label="查看会话成员"
+            aria-expanded={membersOpen} onClick={toggleMembers} aria-controls="members-panel">{roles.length} 位成员</button>
+        </div>
       </div>
       <div className="chat-header-tools">
         <IconButton icon={PanelRight} label={contentOpen ? '收起内容详情' : '展开内容详情'} onClick={toggleContent}
@@ -1193,18 +1306,28 @@ function Chat({ state, thread, command, drafts, error, membersOpen, contentOpen,
       setAtBottom(stick.current)
     }}>
       {thread.anchor && <div className="thread-anchor"><Reply size={17} /><div><strong>{anchorName}</strong><p>{thread.anchor.text}</p></div></div>}
-      {messages.length === 0 && <Hero thread={thread} roles={roles} onPrompt={text => setFill({ text })} />}
       {messages.length > 0 && <section className="message-list" aria-label="会话记录">
-        {messages.map(message => <Message key={message.id} message={message} draft={drafts[message.id]} thread={thread} roles={state.roles} user={user} onView={onView}
+        {messages.map(message => <Message key={message.id} message={message} draft={drafts[message.id]} thread={thread} roles={state.roles} user={user} onView={onView} onMember={onMember}
+          onMemberMenu={openMemberMenu}
           onConversation={id => command('select', { threadId: id })}
           onReply={() => { onTask(null); setReplyToId(message.id) }}
           onInvite={roleId => command('inviteReply', { threadId: thread.id, messageId: message.id, roleId })} />)}
       </section>}
     </div>
     {!atBottom && <button type="button" className="jump-latest" onClick={moveToBottom}><ArrowDown size={15} />回到最新</button>}
-    <Composer thread={thread} roles={roles} threads={state.threads} user={user} fill={fill} error={error} command={command} attachment={attachment} onAttachmentHandled={onAttachmentHandled}
+    <Composer thread={thread} roles={roles} threads={state.threads} user={user} fill={fill} error={error} command={command} attachment={attachment} onAttachmentHandled={onAttachmentHandled} composerRef={composer}
       task={byId(thread.tasks || [], taskId)} clearTask={() => onTask(null)}
       quote={byId(thread.messages, replyToId)} clearQuote={id => setReplyToId(current => current === id ? null : current)} />
+    {memberMenu && menuRole && <ContextMenu menu={memberMenu} close={closeMemberMenu} label={menuRole.name + '的头像菜单'}>
+      {canMention && <button type="button" role="menuitem" onClick={() => {
+        closeMemberMenu()
+        composer.current?.mention(menuRole.name)
+      }}><AtSign size={15} />{'@' + menuRole.name}</button>}
+      <button type="button" role="menuitem" onClick={() => {
+        closeMemberMenu()
+        onMember(memberMenu.trigger, menuRole)
+      }}><UserRound size={15} />查看资料</button>
+    </ContextMenu>}
   </main>
 }
 
@@ -1221,6 +1344,9 @@ function App() {
   const [page, setPage] = useState('chat')
   const [dialog, show] = useState(null)
   const [menu, setMenu] = useState(null)
+  const [memberCard, setMemberCard] = useState(null)
+  const closeMember = useCallback(() => setMemberCard(null), [])
+  const openMember = (trigger, role) => setMemberCard(current => current?.trigger === trigger ? null : { roleId: role.id, trigger })
   const [sidebarFeedback, setSidebarFeedback] = useState(null)
   const closeMenu = useCallback(() => setMenu(null), [])
   const theme = state ? appTheme(state.settings.theme) : initialTheme
@@ -1286,12 +1412,23 @@ function App() {
   }
   function openMenu(event, target, kind = 'thread') {
     event.preventDefault()
-    const trigger = event.currentTarget
-    const rect = trigger.getBoundingClientRect()
-    const fromPointer = event.type === 'contextmenu' && (event.clientX || event.clientY)
-    setMenu({ id: target.id, kind, trigger,
-      x: fromPointer ? event.clientX : rect.left, y: fromPointer ? event.clientY : rect.bottom + 4 })
+    if (kind === 'group' && isBuiltinThreadGroup(target.id)) return
+    setMenu({ id: target.id, kind, ...contextMenuAnchor(event) })
   }
+  const readingThread = page === 'chat' && state?.threads.find(item => item.id === state.activeThreadId)
+  useEffect(() => {
+    if (!readingThread) return
+    const mark = () => {
+      if (document.visibilityState === 'visible' && document.hasFocus() && readingThread.unread) {
+        void api.run('markRead', { threadId: readingThread.id, seq: readingThread.messageSeq }).catch(() => {})
+      }
+    }
+    mark()
+    window.addEventListener('focus', mark)
+    document.addEventListener('visibilitychange', mark)
+    return () => { window.removeEventListener('focus', mark); document.removeEventListener('visibilitychange', mark) }
+  }, [readingThread?.id, readingThread?.messageSeq, readingThread?.unread])
+  useEffect(() => { setMemberCard(null) }, [state?.activeThreadId, page])
   if (!state) return <div className="app-loading" role="status"><img src={appIcon} alt="" />{loadingError || '正在打开会话…'}</div>
   const thread = byId(state.threads, state.activeThreadId) || state.threads[0]
   const roles = thread ? thread.roleIds.map(id => byId(state.roles, id)).filter(Boolean) : []
@@ -1340,23 +1477,22 @@ function App() {
       <SideBar state={state} page={page} navigate={setPage} show={show} command={command} sidebarAction={sidebarAction}
         openMenu={openMenu} close={() => setSidebar(false)} />
       {page === 'roles' ? <RoleLibrary roles={state.roles} show={show} /> : thread ? <React.Fragment key={thread.id}>
-        <Chat state={state} thread={thread} command={command} drafts={drafts} error={error} onView={openContent}
+        <Chat state={state} thread={thread} command={command} drafts={drafts} error={error} onView={openContent} onMember={openMember}
           membersOpen={membersOpen} contentOpen={contentOpen} toggleMembers={() => setMembers(!membersOpen)}
           toggleContent={() => updatePanel(current => ({ ...current, open: !current.open }))}
           attachment={attachment?.threadId === thread.id ? attachment : null} onAttach={addAttachment}
           taskId={followUp?.threadId === thread.id ? followUp.id : null} onTask={selectTask}
           onAttachmentHandled={request => setAttachment(current => current === request ? null : current)} />
-        <MembersPanel thread={thread} roles={roles} show={show} onView={openContent} open={membersOpen} />
+        <MembersPanel thread={thread} roles={roles} show={show} onView={openContent} open={membersOpen} onMember={openMember} />
         {contentOpen && <ContentPanel thread={contentThread} roles={state.roles} drafts={drafts} tabs={panel.tabs}
           active={panel.active} onSelect={id => updatePanel(current => ({ ...current, active: id }))} onView={openContent} onTabClose={closeTab} onTask={selectTask}
-          suspended={Boolean(dialog || menu || sidebar)}
+          suspended={Boolean(dialog || menu || memberCard || sidebar)}
           onReference={path => addAttachment({ path })} onResize={width => setContentWidth(Math.max(240, Math.min(innerWidth, Math.round(width))))} />}
-      </React.Fragment> : <main className="empty-conversations"><MessageSquare size={27} /><h1>还没有会话</h1>
-        <button className="primary-button" onClick={() => show({ type: 'room' })}><Plus size={16} />新建会话</button></main>}
+      </React.Fragment> : <main className="empty-conversations" />}
     </div>
     {sidebarFeedback && <div className={'sidebar-feedback' + (sidebarFeedback.error ? ' failed' : '')}
       role={sidebarFeedback.error ? 'alert' : 'status'}>{sidebarFeedback.text}</div>}
-    {menu && <SidebarContextMenu menu={menu} close={closeMenu} canMove={menuThread && !menuThread.parentId && state.threadGroups.length > 1} choose={type => {
+    {menu && <SidebarContextMenu menu={menu} close={closeMenu} direct={menuThread?.kind === 'direct'} canMove={menuThread && menuThread.kind !== 'direct' && !menuThread.parentId && state.threadGroups.filter(group => group.id !== DIRECT_THREAD_GROUP).length > 1} choose={type => {
       closeMenu()
       if (type === 'copyThreadId') {
         void sidebarAction(() => api.copyThreadId(menu.id), '已复制会话 ID')
@@ -1365,19 +1501,21 @@ function App() {
         void sidebarAction(() => api.exportThread(menu.id), '会话已导出')
       } else show({ type, ...(menu.kind === 'group' ? { groupId: menu.id } : { threadId: menu.id }) })
     }} />}
+    {memberCard && byId(state.roles, memberCard.roleId) && <MemberCard card={memberCard} role={byId(state.roles, memberCard.roleId)} close={closeMember}
+      onMessage={async roleId => { await api.run('direct', { roleId }); setPage('chat'); setSidebar(false) }} />}
     {dialog?.type === 'role' && <RoleDialog role={dialog.role} close={close} />}
     {dialog?.type === 'settings' && <SettingsDialog settings={state.settings} runtimes={state.runtimes} memory={state.memory} close={close} />}
     {dialog?.type === 'newGroup' && <GroupNameDialog close={close} />}
-    {dialog?.type === 'renameGroup' && dialogGroup && <GroupNameDialog group={dialogGroup} close={close} />}
+    {dialog?.type === 'renameGroup' && dialogGroup && !isBuiltinThreadGroup(dialogGroup.id) && <GroupNameDialog group={dialogGroup} close={close} />}
     {dialog?.type === 'deleteGroup' && dialogGroup && <DeleteGroupDialog group={dialogGroup} close={close} />}
-    {dialog?.type === 'moveThread' && dialogThread && <MoveThreadDialog thread={dialogThread} groups={state.threadGroups} close={close} />}
+    {dialog?.type === 'moveThread' && dialogThread && <MoveThreadDialog thread={dialogThread} groups={state.threadGroups.filter(group => group.id !== DIRECT_THREAD_GROUP)} close={close} />}
     {dialog?.type === 'renameThread' && dialogThread && <RenameThreadDialog thread={dialogThread} close={close} />}
     {dialog?.type === 'deleteThread' && dialogThread && <DeleteThreadDialog thread={dialogThread} close={close}
       hasReplies={state.threads.some(item => item.parentId === dialogThread.id)} />}
     {dialog?.type === 'sessionSettings' && dialogThread && <SessionSettings thread={dialogThread} defaultDirectory={state.defaultDirectory}
       computerAvailable={state.computerAvailable} close={close} />}
     {dialog?.type === 'threadRoles' && dialogThread && <ThreadMembersDialog thread={dialogThread} roles={state.roles} close={close} />}
-    {dialog?.type === 'room' && <ThreadDialog roles={state.roles} defaultDirectory={state.defaultDirectory}
+    {dialog?.type === 'room' && <ThreadDialog roles={state.roles} groupId={dialog.groupId} defaultDirectory={state.defaultDirectory}
       computerAvailable={state.computerAvailable} close={close} onSaved={() => { close(); setPage('chat') }} />}
   </div>
 }

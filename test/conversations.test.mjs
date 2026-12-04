@@ -383,14 +383,19 @@ test('legacy conversations move into the default group and activity follows the 
 
   const reopened = new Conversations({ store: new Store(file), defaultDirectory: app.defaultDirectory, locate: () => null, readCatalog: null })
   const thread = id => reopened.snapshot().threads.find(item => item.id === id)
-  assert.deepEqual(reopened.snapshot().threadGroups.map(group => group.id), ['default'])
+  assert.deepEqual(reopened.snapshot().threadGroups.map(group => group.id), ['direct', 'default'])
   assert.equal(thread('clubroom').groupId, 'default')
   assert.equal(thread('clubroom').activityAt, thread(branch).messages[0].at)
   reopened.dispatch('createThreadGroup', { name: '项目' })
   const groupId = reopened.snapshot().threadGroups.at(-1).id
   assert.throws(() => reopened.dispatch('createThreadGroup', { name: '项目' }), /同名/)
+  reopened.dispatch('createThreadGroup', { name: '资料' })
+  const otherGroupId = reopened.snapshot().threadGroups.at(-1).id
+  reopened.dispatch('reorderThreadGroup', { groupId, targetGroupId: otherGroupId, position: 'after' })
+  assert.deepEqual(new Store(file).value.threadGroups.map(group => group.id), ['direct', 'default', otherGroupId, groupId])
+  assert.throws(() => reopened.dispatch('reorderThreadGroup', { groupId, targetGroupId: 'default', position: 'before' }), /固定分组/)
   const roomId = reopened.dispatch('room', { name: '新会话', groupId, roleIds: [] })
-  assert.equal(thread(roomId).groupId, 'default')
+  assert.equal(thread(roomId).groupId, groupId)
   assert.ok(thread(roomId).activityAt > thread('clubroom').activityAt)
   const activity = thread('clubroom').activityAt
   reopened.dispatch('moveThread', { threadId: 'clubroom', groupId })
@@ -665,6 +670,55 @@ test('a quoted reply stays in the current chat and preserves the quoted text in 
   assert.equal(reopened.activeThreadId, threadId)
   assert.equal(reopened.threads.length, 3)
   assert.equal(reopened.threads[0].messages.at(-2).replyToId, quote.id)
+})
+
+for (const [text, author, targets] of [
+  ['请解释这句话', 'deepseek', ['deepseek']],
+  ['@大肥鱼 看看', 'deepseek', ['deepseek']],
+  ['@小龙娘 请检查', 'deepseek', ['codex', 'deepseek']],
+  ['需要让龙娘从回复机制上把这个问题一起处理一下', 'deepseek', ['codex', 'deepseek']],
+  ['@大肥鱼 现在的群聊回复机制也有问题，例如我刚刚是回复你的，但是小龙娘也回复我了，需要让龙娘从回复机制上把这个问题一起处理一下。', 'deepseek', ['deepseek', 'codex']],
+  ['小龙娘也回复我了', 'deepseek', ['deepseek']],
+  ['你们怎么看？', undefined, undefined],
+]) {
+  test('quoted reply routes recipients: ' + text, async t => {
+    const calls = []
+    const drafts = []
+    const { app, store, file } = workspace(t, async call => {
+      calls.push(call)
+      call.onDraft(call.type)
+      // Even an uncooperative passive member must not publish or start work.
+      return { text: targets && !targets.includes(call.type) ? start('不应误领任务') : '已说明。', sessionId: call.type + '-chat' }
+    })
+    store.mutate(state => {
+      state.roles.find(role => role.id === 'codex').name = '小龙娘'
+      state.roles.find(role => role.id === 'deepseek').name = '大肥鱼'
+      state.threads[0].messages.push({ id: 'quote', text: '已核对的结论', status: 'done', at: 1,
+        ...(author && { author: { id: author, name: '大肥鱼' } }) })
+    })
+    app.draft = event => drafts.push(event.text)
+    app.dispatch('send', { threadId: 'clubroom', text, replyToId: 'quote' })
+    await settled(app)
+    const thread = new Store(file).value.threads[0]
+    assert.deepEqual(thread.messages.find(message => message.text === text).targetIds, targets)
+    assert.deepEqual(calls.map(call => call.type).sort(), ['codex', 'deepseek'])
+    const allowed = targets || ['codex', 'deepseek']
+    assert.deepEqual(drafts.sort(), [...allowed].sort())
+    assert.deepEqual(thread.messages.filter(message => message.sourceMessageId).map(message => message.author.id).sort(), [...allowed].sort())
+    assert.deepEqual(thread.tasks || [], [])
+    if (!allowed.includes('codex')) {
+      assert.match(calls.find(call => call.type === 'codex').prompt, /回复或指派对象是 大肥鱼[\s\S]*只输出 \[略过\]/)
+    }
+  })
+}
+
+test('a silent reply with a task control block cannot publish or start work', async t => {
+  const { app } = workspace(t, async () => ({ text: action({ kind: 'start', title: '误领', instructions: '误领', access: 'read' }, ' [略过] ') }))
+  app.dispatch('send', { threadId: 'clubroom', text: '无需接话' })
+  await settled(app)
+  const thread = app.snapshot().threads[0]
+  assert.deepEqual(thread.messages.map(message => message.text), ['无需接话'])
+  assert.deepEqual(thread.tasks, [])
 })
 
 test('composer references are scoped to the conversation and reach the selected runtime with visible reply status', async t => {

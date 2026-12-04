@@ -162,4 +162,10 @@ test('explicit name requests target members without treating a conversation topi
   assert.deepEqual(directedMembers('龙娘生成的图很好看，你们觉得呢？', roles), [])
   assert.deepEqual(directedMembers('来聊聊龙娘昨天画的东西', roles), [])
   assert.deepEqual(directedMembers('@大肥鱼 看看', roles), ['fish'])
+  assert.deepEqual(directedMembers('@大肥鱼 看看，龙娘检查回复机制', roles), ['fish', 'dragon'])
+  assert.deepEqual(directedMembers('这条需要修改，需要让龙娘从回复机制上把问题处理一下', roles), ['dragon'])
+  const renamed = [{ id: 'dragon', name: '小龙娘' }, { id: 'fish', name: '大肥鱼' }]
+  assert.deepEqual(directedMembers('@大肥鱼 现在的群聊回复机制也有问题，例如我刚刚是回复你的，但是小龙娘也回复我了，需要让龙娘从回复机制上把这个问题一起处理一下。', renamed), ['fish', 'dragon'])
+  assert.deepEqual(directedMembers('@大肥鱼 小龙娘也回复我了', renamed), ['fish'])
+  assert.deepEqual(directedMembers('请让龙娘检查', [...renamed, { id: 'other', name: '龙娘' }]), [])
 })

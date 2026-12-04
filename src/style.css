@@ -81,18 +81,25 @@ svg { flex: 0 0 auto; }
 .side-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 6px 7px 9px; color: var(--muted); font-weight: 700; font-size: 11px; }
 .side-heading .icon-button { width: 24px; height: 24px; }
 .side-heading .icon-button svg { width: 15px; }
-.thread-group { border: 1px solid transparent; border-radius: 10px; margin-bottom: 6px; }
-.thread-group.drop-target { border-color: var(--focus); background: var(--selected); }
+.thread-group { position: relative; border: 1px solid transparent; border-radius: 10px; margin-bottom: 6px; }
+.thread-group[data-drop="inside"] { border-color: var(--focus); background: var(--selected); }
+.thread-group:is([data-drop="before"], [data-drop="after"])::after {
+  content: ''; position: absolute; left: 6px; right: 6px; height: 2px; border-radius: 2px; background: var(--focus); pointer-events: none;
+}
+.thread-group[data-drop="before"]::after { top: -3px; }
+.thread-group[data-drop="after"]::after { bottom: -3px; }
 .thread-group-header { display: flex; align-items: center; gap: 2px; }
 .thread-group-toggle {
   display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; min-height: 32px; padding: 4px 8px;
   border: 0; border-radius: 8px; background: transparent; text-align: left; color: var(--muted); font-size: 12px; font-weight: 800;
 }
 .thread-group-toggle:hover { background: var(--soft); }
+.thread-group-toggle[draggable="true"] { cursor: grab; }
 .thread-group-toggle > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-group-toggle > svg { flex-shrink: 0; color: var(--deep-accent); }
 .thread-group-toggle[aria-expanded="true"] .group-chevron { transform: rotate(90deg); }
-.thread-group-header .thread-group-menu { width: 25px; height: 28px; }
+.thread-group-header .thread-group-action { width: 25px; height: 28px; }
+.thread-group-action svg { width: 15px; height: 15px; }
 .thread-group-list { padding-left: 10px; padding-top: 2px; }
 .thread-group-list .room-link:not(.branch-link) { min-height: 33px; }
 .thread-group-empty { padding: 5px 10px; color: var(--muted); font-size: 11px; }
@@ -115,11 +122,6 @@ svg { flex: 0 0 auto; }
 .nav-dot { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--focus); }
 .branch-link { margin-left: var(--branch-indent); width: calc(100% - var(--branch-indent)); min-height: 32px; padding-left: 11px; font-size: 12px; }
 .branch-link.current-branch { background: var(--soft); font-weight: 700; color: var(--deep-accent); }
-.ghost-new {
-  display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; border-radius: 8px;
-  padding: 9px 10px; color: var(--muted); font-size: 12px; text-align: left; margin-top: 6px;
-}
-.ghost-new:hover { background: var(--soft); color: var(--deep-accent); }
 .runtime-link {
   display: grid; grid-template-columns: 31px minmax(0, 1fr) 14px; align-items: center; gap: 9px; border: 1px solid var(--stroke);
   background: var(--surface); border-radius: 11px; padding: 9px; text-align: left; color: var(--muted);
@@ -485,10 +487,10 @@ svg { flex: 0 0 auto; }
 .pop-menu :is(button, label):hover { background: var(--soft); }
 .pop-menu label { cursor: pointer; flex-direction: row; }
 .pop-menu label input { margin-left: auto; }
-.thread-menu { position: fixed; z-index: 10; bottom: auto; min-width: 132px; }
-.thread-menu .delete-action { color: var(--danger); }
-.thread-menu .delete-action:hover { background: var(--danger-surface); }
-.thread-menu .thread-id-item { max-width: 236px; }
+.context-menu { position: fixed; z-index: 10; bottom: auto; min-width: 132px; }
+.context-menu .delete-action { color: var(--danger); }
+.context-menu .delete-action:hover { background: var(--danger-surface); }
+.context-menu .thread-id-item { max-width: 236px; }
 .thread-id-item > svg { flex-shrink: 0; }
 .thread-id-item code { overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 10px; }
 .sidebar-feedback {
@@ -671,3 +673,23 @@ legend { margin-bottom: 5px; font-size: 12px; font-weight: 700; color: var(--mut
 
 .role-status { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
 .working-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; }
+
+/* Member popover and unread conversation summaries. */
+.member-avatar-button { display: inline-flex; align-items: center; flex: 0 0 auto; padding: 0; border: 0; border-radius: 12px; background: transparent; align-self: flex-start; cursor: pointer; }
+.member-avatar-button .avatar { margin-left: 0; }
+.avatar-stack .member-avatar-button + .member-avatar-button { margin-left: -4px; }
+.avatar-group .member-count { border: 0; padding: 2px 4px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.member-profile { position: fixed; z-index: 100; display: grid; grid-template-columns: minmax(100px, 40%) minmax(0, 1fr); width: min(420px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; border: 1px solid var(--stroke); border-radius: 16px; background: var(--surface); box-shadow: 0 14px 44px #0003; }
+.member-profile-art { display: flex; align-items: flex-end; justify-content: center; min-height: 240px; overflow: hidden; background: var(--dragon-art); }
+.member-profile-art.deepseek { background: var(--fish-art); }
+.member-profile-art img { width: 100%; max-height: 310px; object-fit: contain; object-position: center bottom; }
+.member-profile-info { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 28px 16px 16px; min-width: 0; }
+.member-profile-info > strong { font-size: 18px; padding-right: 14px; overflow-wrap: anywhere; }
+.member-profile-info > span, .member-profile-info p { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.member-profile-info p { line-height: 1.6; margin: 0 0 12px; }
+.member-profile-info > .primary-button { align-self: flex-end; margin-top: auto; }
+.member-profile-close { position: absolute; top: 3px; right: 3px; }
+.unread-dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #e34b58; }
+.room-link-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.room-link-text > span, .room-link-text > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-link-text > small { color: var(--muted); font-size: 10px; font-weight: 400; }

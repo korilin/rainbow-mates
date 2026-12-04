@@ -9,7 +9,7 @@ import { readRuntimeCatalog } from './models.mjs'
 import { chatActionInstructions, parseChatAction, visibleChatDraft } from './chat-action.mjs'
 import { directedMembers, findMentions } from '../shared/mentions.mjs'
 import { inlineReferenceKinds, matchesInlineReference, referenceLimit } from '../shared/composer-references.mjs'
-import { DEFAULT_THREAD_GROUP } from '../shared/thread-groups.mjs'
+import { DEFAULT_THREAD_GROUP, DIRECT_THREAD_GROUP, isBuiltinThreadGroup } from '../shared/thread-groups.mjs'
 import { referenceContext, runtimeReferences } from './references.mjs'
 import { checkpointInstructions, hideMemoryDraft, memoryInstructions, parseMemoryReply } from './memory/protocol.mjs'
 import { checkpointContext, taskCheckpoint } from './memory/checkpoints.mjs'
@@ -324,10 +324,10 @@ export function buildPrompt(thread, role, roles, job, { model, modelName, effort
 
 function participationPrompt(source, role, roles) {
   const targetIds = source?.targetIds || []
-  if (targetIds.includes(role.id)) return '用户点名了你。按聊天线程的规则回应这条消息。'
+  if (targetIds.includes(role.id)) return '用户点名、指派了你，或正在回复你的消息。按聊天线程的规则回应这条消息。'
   if (targetIds.length) {
     const names = roles.filter(item => targetIds.includes(item.id)).map(item => item.name).join('、')
-    return '这条消息点名了 ' + names + '。仅阅读这条群消息以保持聊天上下文，避免调用工具或采取行动，只输出 [略过]。'
+    return '这条消息的回复或指派对象是 ' + names + '。仅阅读这条群消息以保持聊天上下文，避免调用工具或采取行动，只输出 [略过]。'
   }
   return '所有成员都收到本消息。根据你的人设、职责和对话判断是否应参与。没有必要接话时只输出 [略过]。'
 }
@@ -436,6 +436,7 @@ export class Conversations {
       memory: this.memory?.status() || (this.memoryStartupError ? { error: this.memoryStartupError, pending: 0 } : undefined),
       threads: threads.map(({ sessions, ...thread }) => ({ ...thread,
         computerUse: thread.computerUse === true,
+        unread: thread.messages.some(message => message.author && message.status === 'done' && (message.seq || 0) > (thread.readSeq || 0)),
         messages: messageTimeline(thread.messages.filter(visibleMessage)).map(publicMessage),
         busy: this.groups.has(thread.id),
         tasks: (thread.tasks || []).map(({ sessions, ...task }) => task) })) }
@@ -497,27 +498,44 @@ export class Conversations {
     const { threadId, groupId } = input
     switch (action) {
       case 'select': return this.change(state => { getThread(state, threadId); state.activeThreadId = threadId })
+      case 'direct': return this.openDirect(input)
+      case 'markRead': return this.change(state => {
+        const thread = getThread(state, threadId)
+        thread.readSeq = Math.max(thread.readSeq || 0, Math.min(thread.messageSeq || 0, Number(input.seq) || 0))
+      })
       case 'room': return this.createRoom(input)
       case 'threadId': return getThread(this.store.value, threadId).id
       case 'moveThread': return this.change(state => {
         const thread = getThread(state, threadId)
         if (thread.parentId) throw new Error('回复线程会随所属会话移动。')
         const group = getGroup(state, groupId)
+        if ((thread.kind === 'direct') !== (group.id === DIRECT_THREAD_GROUP)) throw new Error('私聊会话保存在私聊分组，群聊会话请使用其他分组。')
         thread.groupId = group.id
         group.collapsed = false
       })
       case 'createThreadGroup': return this.change(state => {
         state.threadGroups.push({ id: randomUUID(), name: groupName(state, input.name) })
       })
+      case 'reorderThreadGroup': return this.change(state => {
+        const { targetGroupId, position } = input
+        const group = getGroup(state, groupId)
+        const target = getGroup(state, targetGroupId)
+        if (isBuiltinThreadGroup(group.id) || isBuiltinThreadGroup(target.id)) throw new Error('系统固定分组不可调整顺序。')
+        if (position !== 'before' && position !== 'after') throw new Error('无效的分组排序位置。')
+        if (group === target) return
+        const groups = state.threadGroups
+        groups.splice(groups.indexOf(group), 1)
+        groups.splice(groups.indexOf(target) + (position === 'after' ? 1 : 0), 0, group)
+      })
       case 'renameThreadGroup': return this.change(state => {
-        if (groupId === DEFAULT_THREAD_GROUP) throw new Error('默认分组的名称固定。')
+        if (isBuiltinThreadGroup(groupId)) throw new Error('系统固定分组不可重命名。')
         getGroup(state, groupId).name = groupName(state, input.name, groupId)
       })
       case 'collapseThreadGroup': return this.change(state => {
         getGroup(state, groupId).collapsed = input.collapsed === true
       })
       case 'deleteThreadGroup': return this.change(state => {
-        if (groupId === DEFAULT_THREAD_GROUP) throw new Error('默认分组不可移除。')
+        if (isBuiltinThreadGroup(groupId)) throw new Error('内置分组不可移除。')
         getGroup(state, groupId)
         const removed = state.threads.filter(thread => thread.groupId === groupId)
         for (const thread of removed) thread.groupId = DEFAULT_THREAD_GROUP
@@ -565,14 +583,35 @@ export class Conversations {
     }
   }
 
+  openDirect({ roleId }) {
+    return this.change(state => {
+      const role = getRole(state, roleId)
+      // Serialized Store mutations make simultaneous clicks reuse the same pair.
+      const directKey = JSON.stringify([state.localProfileId, role.id])
+      let thread = state.threads.find(item => item.kind === 'direct' && item.directKey === directKey)
+      if (!thread) {
+        thread = { id: randomUUID(), name: role.name, kind: 'direct', directKey, roleIds: [role.id],
+          groupId: DIRECT_THREAD_GROUP, messages: [], sessions: {}, messageSeq: 0, readSeq: 0,
+          cwd: '', writeAccess: false, computerUse: false, autoHandoff: false }
+        state.threads.push(thread)
+        touchThread(state, thread)
+      }
+      getGroup(state, DIRECT_THREAD_GROUP).collapsed = false
+      state.activeThreadId = thread.id
+      return thread.id
+    })
+  }
+
   createRoom(input) {
     return this.change(state => {
+      const group = getGroup(state, input.groupId ?? DEFAULT_THREAD_GROUP)
+      if (group.id === DIRECT_THREAD_GROUP) throw new Error('私聊分组只能存放私聊会话。')
       const id = randomUUID()
       const config = this.threadConfig(state, input)
-      const thread = { ...config, id, kind: 'chat', groupId: DEFAULT_THREAD_GROUP, messages: [], sessions: {} }
+      const thread = { ...config, id, kind: 'chat', groupId: group.id, messages: [], sessions: {} }
       touchThread(state, thread)
       state.threads.push(thread)
-      getGroup(state, DEFAULT_THREAD_GROUP).collapsed = false
+      group.collapsed = false
       state.activeThreadId = id
       return id
     })
@@ -581,6 +620,7 @@ export class Conversations {
   deleteThread(threadId) {
     const deleted = this.change(state => {
       const root = getThread(state, threadId)
+      if (root.kind === 'direct') throw new Error('暂不支持删除私聊会话。')
       const removed = new Set(threadFamily(state, root).map(thread => thread.id))
       for (const id of removed) {
         if (this.groups.has(id)) throw new Error('请等待此会话及回复线程中的成员完成工作。')
@@ -616,6 +656,7 @@ export class Conversations {
   openReply({ threadId, messageId }) {
     return this.change(state => {
       const parent = getThread(state, threadId)
+      if (parent.kind === 'direct') throw new Error('请直接在私聊中回复。')
       const source = parent.messages.find(message => message.id === messageId)
       if (!source?.text || (source.author && source.status !== 'done')) throw new Error('这条消息暂时无法开启回复线程。')
       const existing = state.threads.find(thread => thread.parentId === threadId && thread.anchorMessageId === messageId)
@@ -642,6 +683,7 @@ export class Conversations {
       const thread = getThread(state, input.threadId)
       if (this.groups.has(thread.id)) throw new Error('请等这轮回复结束后再修改会话。')
       const config = this.threadConfig(state, { ...thread, ...input })
+      if (thread.kind === 'direct') { config.roleIds = thread.roleIds; config.autoHandoff = false }
       for (const scope of [thread, ...(thread.tasks || [])]) {
         if (thread.cwd !== config.cwd || thread.writeAccess !== config.writeAccess) scope.sessions = {}
         for (const id of Object.keys(scope.sessions)) if (!config.roleIds.includes(id)) delete scope.sessions[id]
@@ -654,6 +696,7 @@ export class Conversations {
     return this.change(state => {
       const thread = getThread(state, input.threadId)
       if (this.groups.has(thread.id)) throw new Error('请等这轮回复结束后再修改成员列表。')
+      if (thread.kind === 'direct') throw new Error('私聊成员固定。')
       thread.roleIds = roster(state, input.roleIds)
       for (const { sessions } of [thread, ...(thread.tasks || [])]) {
         for (const id of Object.keys(sessions)) if (!thread.roleIds.includes(id)) delete sessions[id]
@@ -704,12 +747,14 @@ export class Conversations {
     })
   }
 
-  send({ threadId, text, targetIds, taskId, replyToId, referenceIds, inlineReferences = [] }) {
+  send({ threadId, text, clientMessageId, targetIds, taskId, replyToId, referenceIds, inlineReferences = [] }) {
     const state = this.store.value
     const thread = getThread(state, threadId)
+    if (clientMessageId !== undefined && (typeof clientMessageId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(clientMessageId))) throw new Error('消息标识无效。')
+    if (clientMessageId && thread.messages.some(message => !message.author && message.clientMessageId === clientMessageId)) return
     const messageText = required(text, MESSAGE_LIMIT, '消息')
     const roles = thread.roleIds.map(id => getRole(state, id))
-    const user = { id: randomUUID(), text: messageText, at: Date.now() }
+    const user = { id: randomUUID(), text: messageText, at: Date.now(), ...(clientMessageId && { clientMessageId }) }
     if (!Array.isArray(inlineReferences) || inlineReferences.length > referenceLimit
       || referenceIds !== undefined && !Array.isArray(referenceIds)) throw new Error('引用格式无效。')
     let previousEnd = 0
@@ -743,13 +788,15 @@ export class Conversations {
       const quoted = thread.messages.find(item => item.id === replyToId && item.text && (!item.author || item.status === 'done'))
       if (!quoted) throw new Error('引用的消息已不可用，请重新选择。')
       user.replyToId = quoted.id
+      if (thread.roleIds.includes(quoted.author?.id)) direct.push(quoted.author.id)
     }
     if (taskId && !taskById(thread, taskId)) throw new Error('未找到这项任务。')
     if (taskId) user.taskId = taskId
-    if (direct.length) user.targetIds = direct
-    const explicit = Array.isArray(targetIds)
-    const ids = explicit ? (direct.length ? direct : roster(state, targetIds).filter(id => thread.roleIds.includes(id))) : thread.roleIds
-    this.submit(threadId, ids, direct.length ? '用户点名' : '用户发送', {
+    if (direct.length) user.targetIds = [...new Set(direct)]
+    if (thread.kind === 'direct') user.targetIds = thread.roleIds
+    const explicit = thread.kind === 'direct' || Array.isArray(targetIds)
+    const ids = thread.kind === 'direct' ? thread.roleIds : explicit ? (direct.length ? user.targetIds : roster(state, targetIds).filter(id => thread.roleIds.includes(id))) : thread.roleIds
+    this.submit(threadId, ids, direct.length ? '用户指定回复对象' : '用户发送', {
       user, chatTaskId: taskId, checkParticipation: !explicit, serial: explicit && !direct.length,
     })
   }
@@ -1156,12 +1203,12 @@ export class Conversations {
         if (result.sessionId) sessions[role.id] = { id: result.sessionId, key: sessionKey, model, effort, messageId: job.messageId, seenSeq,
           ...(globalChat && { threadId, lastChatAt: Date.now() }),
           setupKey: context.setupKey, taskKey: context.taskKey, writeAccess }
-        if (passive || (job.checkParticipation || job.handoffTaskId) && result.text.trim() === '[略过]') {
+        const chatReply = job.chatLane ? parseChatAction(result.text) : { text: result.text }
+        const replyText = stripLegacyNotes(chatReply.text)
+        if (passive || (job.checkParticipation || job.handoffTaskId) && replyText.trim() === '[略过]') {
           updated.messages = updated.messages.filter(item => item.id !== job.messageId)
           return
         }
-        const chatReply = job.chatLane ? parseChatAction(result.text) : { text: result.text }
-        const replyText = stripLegacyNotes(chatReply.text)
         if (currentTask) {
           currentTask.appliedRevisions = entry.observedRevisions
           if ((currentTask.revisions || []).length > entry.observedRevisions) {
