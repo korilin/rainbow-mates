@@ -1,3 +1,5 @@
+import { desktopMessageLimit, messageText } from './message-text.mjs'
+
 export const inlineReferenceKinds = ['skill', 'plugin', 'conversation']
 export const referenceLimit = 8
 
@@ -33,19 +35,23 @@ export function rebaseReferences(previous, next, spans) {
   })
 }
 
-export function referencesForSend(text, spans) {
-  const trimmed = text.trim()
-  const offset = text.length - text.trimStart().length
-  return {
-    text: trimmed,
-    inlineReferences: spans
-      .map(({ start, end, ...span }) => ({ ...span, start: start - offset, end: end - offset }))
-      .filter(span => span.start >= 0 && span.end <= trimmed.length),
+export function referencesForSend(text, inlineReferences) {
+  return { text: messageText(text, desktopMessageLimit), inlineReferences }
+}
+
+export function validReferenceOffsets(text, spans) {
+  let previousEnd = 0
+  for (const span of spans) {
+    if (!span || typeof span.id !== 'string' || !inlineReferenceKinds.includes(span.kind) ||
+        !Number.isInteger(span.start) || !Number.isInteger(span.end) ||
+        span.start < previousEnd || span.start >= span.end || span.end > text.length) return false
+    previousEnd = span.end
   }
+  return true
 }
 
 export function matchesInlineReference(text, span, item) {
-  return Boolean(item && item.kind === span.kind
+  return Boolean(item && typeof item.name === 'string' && item.kind === span.kind
     && (span.kind === 'conversation' ? span.symbol === '@' : ['@', '$', '/'].includes(span.symbol))
     && text.slice(span.start, span.end) === span.symbol + inlineReferenceName(item.name))
 }

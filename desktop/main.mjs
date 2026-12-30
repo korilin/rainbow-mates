@@ -1,18 +1,14 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, protocol } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, protocol, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { constants, createReadStream, createWriteStream, existsSync, mkdirSync } from 'node:fs'
+import { constants, createReadStream, createWriteStream, mkdirSync } from 'node:fs'
 import { rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import metadata from '../package.json' with { type: 'json' }
 import { Store } from './store.mjs'
 import { Conversations } from './conversations.mjs'
-import { ComputerBridge } from './computer.mjs'
-import { createMacDesktop } from './computer-macos.mjs'
-import { closeCodexServers } from './codex-server.mjs'
-import { RoleMemory } from './memory/service.mjs'
-import { cachedModel, modelDirectory } from './memory/encoder.mjs'
+import { PartnerClient, partnerSettings } from './partner-client.mjs'
 import { displayVersion } from './app-version.mjs'
 import { References } from './references.mjs'
 import { readAssetPreview, streamAsset } from './content.mjs'
@@ -26,17 +22,12 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'rainbow-content', privileges: {
 app.setName(metadata.productName)
 if (process.env.RDS_USER_DATA_DIR) {
   app.setPath('userData', resolve(process.env.RDS_USER_DATA_DIR))
-} else {
-  // Existing installations can keep their working directory and native session paths.
-  const legacyData = join(app.getPath('appData'), 'Rainbow Deskmates')
-  if (existsSync(join(legacyData, 'workspace.json')) && !existsSync(join(app.getPath('userData'), 'workspace.json'))) {
-    app.setPath('userData', legacyData)
-  }
 }
 const ready = app.requestSingleInstanceLock()
 let window
 let conversations
 let panelBrowser
+let partnerPoll
 const here = fileURLToPath(new URL('.', import.meta.url))
 const icon = join(here, '..', 'dist', 'app-icon.png')
 const withAppVersion = state => ({ ...state, appVersion: displayVersion, packaged: app.isPackaged })
@@ -128,27 +119,19 @@ else {
     const data = app.getPath('userData')
     const work = join(data, 'workspace')
     const profileDirectory = join(data, 'profile-avatars')
-    const computer = new ComputerBridge(createMacDesktop())
     const references = new References()
     mkdirSync(work, { recursive: true, mode: 0o700 })
-    let memory
-    let memoryStartupError
+    let store
+    let partner
     try {
-      memory = new RoleMemory({
-        filename: join(data, 'memory.sqlite'),
-        modelDirectory: app.isPackaged ? join(process.resourcesPath, modelDirectory) : cachedModel(),
-      })
-    } catch (error) { memoryStartupError = error.message }
-    try {
-      await rm(join(data, 'notes'), { recursive: true, force: true })
+      store = new Store(join(data, 'workspace-channel.json'))
+      partner = new PartnerClient(() => store.value.settings)
       conversations = new Conversations({
-        store: new Store(join(data, 'workspace.json')), defaultDirectory: work, computer, references, memory, memoryStartupError,
+        store, defaultDirectory: work, references, partner,
         publish: value => {
           applyTheme(appTheme(value.settings.theme))
           notify('rainbow:state', withAppVersion(value))
         },
-        draft: value => notify('rainbow:draft', value),
-        activity: value => notify('rainbow:activity', value),
       })
     } catch (error) {
       dialog.showErrorBox('无法读取本地数据', error.message + '\n\n' + data)
@@ -156,7 +139,14 @@ else {
       return
     }
     ipcMain.handle('rainbow:snapshot', guard(() => withAppVersion(conversations.snapshot())))
-    ipcMain.handle('rainbow:run', guard((action, payload) => conversations.dispatch(action, payload)))
+    ipcMain.handle('rainbow:run', guard((action, payload) => {
+      if (action === 'partnerAdmin') {
+        const url = store.value.settings.partnerUrl
+        if (!url) throw new Error('请先保存角色服务地址。')
+        return shell.openExternal(partnerSettings({ partnerUrl: url }, store.value.settings).partnerUrl)
+      }
+      return conversations.dispatch(action, payload)
+    }))
     ipcMain.handle('rainbow:copy-thread-id', guard(threadId => {
       clipboard.writeText(conversations.dispatch('threadId', { threadId }))
     }))
@@ -182,13 +172,15 @@ else {
       return result.canceled || !result.filePaths[0] ? null : previewUserAvatar(result.filePaths[0])
     }))
     ipcMain.handle('rainbow:profile-save', guard(profile => saveUserProfile(conversations, profileDirectory, profile)))
-    ipcMain.handle('rainbow:settings-save', guard(({ profile, codexPath, deepseekPath }) => {
-      if (typeof codexPath !== 'string' || typeof deepseekPath !== 'string'
-        || codexPath.length > 4096 || deepseekPath.length > 4096) throw new Error('运行时路径无效。')
-      saveUserProfile(conversations, profileDirectory, profile, {
-        codexPath: codexPath.trim(), deepseekPath: deepseekPath.trim(),
-      })
-      conversations.refreshModels()
+    ipcMain.handle('rainbow:settings-save', guard(async ({ profile, partnerUrl, partnerApiKey }) => {
+      const settings = partnerSettings({ partnerUrl, partnerApiKey }, store.value.settings)
+      const changed = settings.partnerUrl !== store.value.settings.partnerUrl || settings.partnerApiKey !== store.value.settings.partnerApiKey
+      const confirmed = changed && settings.partnerUrl ? await partner.state(settings) : undefined
+      saveUserProfile(conversations, profileDirectory, profile, settings)
+      if (changed) {
+        conversations.stopAll()
+        await conversations.refreshPartner(store.value.settings, confirmed)
+      }
     }))
     ipcMain.handle('rainbow:content-asset', guard(async (threadId, messageId, id) =>
       readAssetPreview(await conversations.messageAsset(threadId, messageId, id))))
@@ -211,11 +203,6 @@ else {
       } catch { /* Missing or unauthorized media. */ }
       return new Response(null, { status: 404 })
     })
-    ipcMain.handle('rainbow:reference-list', guard((threadId, kind) => {
-      if (kind !== 'skill' && kind !== 'plugin') throw new Error('未知引用类型。')
-      const { cwd, binaries } = conversations.referenceScope(threadId)
-      return references.catalog(threadId, kind, cwd, binaries)
-    }))
     ipcMain.handle('rainbow:reference-files', guard(async (threadId, kind = 'file') => {
       if (kind !== 'file' && kind !== 'directory') throw new Error('引用类型无效。')
       const directory = kind === 'directory'
@@ -226,18 +213,10 @@ else {
       if (result.canceled) return []
       return references.paths(threadId, result.filePaths)
     }))
-    ipcMain.handle('rainbow:computer-access', guard(request => {
-      if (request !== undefined && request !== 'accessibility' && request !== 'screen') throw new Error('未知的系统权限。')
-      return computer.status(request)
-    }))
-    ipcMain.handle('rainbow:models', guard(type => {
-      if (type !== 'codex' && type !== 'deepseek') throw new Error('未知运行时。')
-      return conversations.modelChoices(type)
-    }))
     ipcMain.handle('rainbow:pick', guard(async kind => {
+      if (kind !== 'directory') throw new Error('请选择会话工作目录。')
       const result = await dialog.showOpenDialog(window, {
-        title: kind === 'directory' ? '选择会话工作目录' : '选择运行时可执行文件',
-        properties: [kind === 'directory' ? 'openDirectory' : 'openFile'],
+        title: '选择会话工作目录', properties: ['openDirectory'],
       })
       return result.filePaths[0] ?? null
     }))
@@ -248,15 +227,24 @@ else {
       { role: 'windowMenu' },
     ]))
     openWindow()
-    conversations.refreshModels()
-    void memory?.start()
-    memory?.tick()
+    let polling = false
+    const refresh = async () => {
+      if (polling) return
+      polling = true
+      try {
+        await conversations.refreshPartner()
+      } catch (error) {
+        console.warn('角色活动同步未完成，将重试。', error.message)
+      } finally { polling = false }
+    }
+    refresh()
+    partnerPoll = setInterval(refresh, 30_000)
+    partnerPoll.unref()
     app.on('activate', () => { if (!window) openWindow() })
   })
   app.on('before-quit', () => {
     conversations?.stopAll()
-    conversations?.memory?.close()
-    closeCodexServers()
+    clearInterval(partnerPoll)
   })
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 }

@@ -3,10 +3,10 @@ import { createRoot } from 'react-dom/client'
 import { fileIcon } from './file-icon.jsx'
 import { ContentMarkdown, ContentPanel, GeneratedMedia, contentKey, workspaceTabId } from './content.jsx'
 import {
-  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, Check, ChevronRight,
-  CircleAlert, ClipboardList, CodeXml, Copy, Download, Ellipsis, FileText, Folder, FolderInput, FolderOpen, FolderPlus, Images, Lightbulb,
-  MessageSquare, Monitor, Moon, PanelLeft, PanelRight, Paperclip, PencilLine, Plus, Puzzle, Reply,
-  Send, Settings, Sparkles, Sun, Trash2, UserRound, UsersRound, X,
+  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, Check, ChevronRight,
+  CircleAlert, ClipboardList, CodeXml, Copy, Download, Ellipsis, ExternalLink, FileText, Folder, FolderInput, FolderOpen, FolderPlus, Images, Lightbulb,
+  MessageSquare, Moon, PanelLeft, PanelRight, Paperclip, PencilLine, Plus, RefreshCw, Reply,
+  Send, Server, Settings, Sparkles, Sun, Trash2, UserRound, UsersRound, X,
 } from 'lucide-react'
 import '@fontsource-variable/nunito'
 import { productName } from '../package.json'
@@ -30,7 +30,8 @@ const appIcon = './app-icon.png'
 const art = (type, form = 'chibi') => './art/' + type + '-' + form + '.png'
 const byId = (items, id) => items.find(item => item.id === id)
 const roleStatus = { disconnected: '未连接', working: '任务中', replying: '回复中', idle: '空闲' }
-const referenceIcons = { directory: Folder, skill: BookOpen, plugin: Puzzle }
+const partnerStatus = partner => partner?.connected ? '已连接' : partner?.configured ? '未连接' : '尚未配置'
+const referenceIcons = { directory: Folder }
 const time = timestamp => new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(timestamp)
 const effortLabels = { none: '关闭', off: '关闭', minimal: 'Minimal', low: 'Low', medium: 'Medium',
   high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' }
@@ -139,7 +140,7 @@ function RoleModelBadge({ role }) {
   return <ModelBadge type={role.type} model={model.id} name={model.label} effort={model.effort} />
 }
 
-function Dialog({ title, children, close, wide = false }) {
+function Dialog({ title, children, close }) {
   const ref = useRef(null)
   const titleId = useId()
   useEffect(() => {
@@ -147,7 +148,7 @@ function Dialog({ title, children, close, wide = false }) {
     dialog.showModal()
     return () => dialog.close()
   }, [])
-  return <dialog className={wide ? 'wide' : ''} ref={ref} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); close() }}
+  return <dialog ref={ref} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); close() }}
     onClick={event => { if (event.target === event.currentTarget) close() }}>
     <div className="dialog-inner">
       <header><h2 id={titleId}>{title}</h2><IconButton icon={X} label="关闭" onClick={close} /></header>
@@ -186,69 +187,6 @@ function useSave(close) {
   return { error, busy, save, setError }
 }
 
-function RoleDialog({ role, close }) {
-  const [data, setData] = useState(role || { name: '', type: 'codex', label: '', personality: '', form: 'chibi' })
-  const { error, busy, save } = useSave(close)
-  const update = (name, value) => setData(prev => ({ ...prev, [name]: value }))
-  const catalog = useModelCatalog(data.type)
-  const selected = catalog.models.find(model => model.id === data.model)
-  const effort = selected && !selected.efforts.length ? '' : data.effort || ''
-  return <Dialog title={role ? '编辑角色' : '创建角色'} close={close} wide>
-    <form onSubmit={event => save(event, 'role', { ...data, effort })}>
-      <div className="role-editor">
-        <div className={'role-preview ' + data.type}>
-          <img src={art(data.type, data.form)} alt={runtimeLabel[data.type] + (data.form === 'chibi' ? ' Q 版' : '立绘')} />
-          <div className="form-toggle" aria-label="角色形态">
-            <button type="button" aria-pressed={data.form === 'standee'} onClick={() => update('form', 'standee')}>立绘</button>
-            <button type="button" aria-pressed={data.form === 'chibi'} onClick={() => update('form', 'chibi')}>Q 版</button>
-          </div>
-        </div>
-        <div className="stack">
-          <label>角色名字<input required maxLength={36} value={data.name} onChange={e => update('name', e.target.value)} placeholder="比如：研发小龙" /></label>
-          <label>Agent 类型<select value={data.type} onChange={e => setData(prev => ({ ...prev, type: e.target.value, model: '', effort: '' }))}><option value="codex">Codex</option><option value="deepseek">DeepSeek Harness (dsh)</option></select></label>
-          <ModelPicker catalog={catalog} value={data.model || ''} effort={effort} selected={selected}
-            onChange={model => setData(prev => ({ ...prev, model, effort: prev.model === model ? prev.effort : '' }))}
-            onEffort={value => update('effort', value)} />
-          <label>角色标签<input required maxLength={40} value={data.label} onChange={e => update('label', e.target.value)} placeholder="比如：彩虹项目 · 研发" /></label>
-          <label>性格与习惯<textarea rows={4} maxLength={4000} value={data.personality} onChange={e => update('personality', e.target.value)} placeholder="它怎么说话，擅长什么，有哪些做事习惯？" /></label>
-        </div>
-      </div>
-      <FormFooter error={error} close={close} label={role ? '保存角色' : '创建角色'} busy={busy} />
-    </form>
-  </Dialog>
-}
-
-function useModelCatalog(type) {
-  const [result, setResult] = useState(null)
-  useEffect(() => {
-    if (!type) return
-    let alive = true
-    api.models(type).then(models => { if (alive) setResult({ type, models, failed: false }) }).catch(() => {
-      if (alive) setResult({ type, models: [], failed: true })
-    })
-    return () => { alive = false }
-  }, [type])
-  return result?.type === type ? { ...result, loading: false } : { models: [], loading: true, failed: false }
-}
-
-function ModelPicker({ catalog, value, effort, selected, onChange, onEffort, modelField = '模型版本', effortField = '推理强度' }) {
-  const efforts = selected?.efforts || []
-  return <div className="model-picker">
-    <label>{modelField}<select required value={value} disabled={!catalog.models.length && !value} onChange={event => onChange(event.target.value)}>
-      <option value="" disabled>选择模型</option>
-      {value && !selected && <option value={value} disabled>{value}{!catalog.loading && !catalog.failed ? '（运行时未列出）' : ''}</option>}
-      {catalog.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-    </select></label>
-    <label>{effortField}<select required={efforts.length > 0} value={effort} disabled={!efforts.length} onChange={event => onEffort(event.target.value)}>
-      <option value="" disabled>{!selected ? '先选择模型' : efforts.length ? '选择推理强度' : '此模型无可选档位'}</option>
-      {effort && !efforts.includes(effort) && <option value={effort} disabled>{effortLabel(effort)}{selected ? '（不可用）' : ''}</option>}
-      {efforts.map(value => <option key={value} value={value}>{effortLabel(value)}</option>)}
-    </select></label>
-    {catalog.loading && <small role="status">正在读取模型…</small>}
-    {(catalog.failed || (!catalog.loading && !catalog.models.length)) && <small>没有可选模型。请检查运行时设置后重新打开。</small>}
-  </div>
-}
-
 function RenameThreadDialog({ thread, close }) {
   const [name, setName] = useState(thread.name)
   const { error, busy, save } = useSave(close)
@@ -264,7 +202,7 @@ function DeleteThreadDialog({ thread, hasReplies, close }) {
   const { error, busy, save } = useSave(close)
   return <Dialog title="删除会话" close={close}>
     <form className="stack" onSubmit={event => save(event, 'deleteThread', { threadId: thread.id })}>
-      <p className="dialog-note delete-note">将删除「{thread.name}」及其中的消息{hasReplies ? '，包括所有回复线程' : ''}。此操作无法撤销。</p>
+      <p className="dialog-note delete-note">将删除「{thread.name}」及其中的消息{hasReplies ? '，包括所有回复线程' : ''}。已连接过角色服务的会话须由服务确认关闭后才会移除，离线期间仍可查看。成员已经收到的消息会保留在个人经历中。此操作无法撤销。</p>
       <FormFooter error={error} close={close} label="删除会话" busy={busy} danger />
     </form>
   </Dialog>
@@ -312,35 +250,7 @@ async function choosePath(kind, update, fail) {
   } catch (error) { fail(errorText(error)) }
 }
 
-function ComputerPermissions({ onError }) {
-  const [permissions, setPermissions] = useState(null)
-  useEffect(() => {
-    let mounted = true
-    const refresh = () => api.computerAccess()
-      .then(value => { if (mounted) setPermissions(value) })
-      .catch(error => { if (mounted) onError(errorText(error)) })
-    void refresh()
-    window.addEventListener('focus', refresh)
-    return () => { mounted = false; window.removeEventListener('focus', refresh) }
-  }, [onError])
-  const request = async kind => {
-    try { setPermissions(await api.computerAccess(kind)) }
-    catch (error) { onError(errorText(error)) }
-  }
-  return <div className="computer-permissions">
-    <p className="dialog-note">成员执行任务时可以查看和操作此 Mac 的界面。界面文字和截图可能发送给成员所用的模型。</p>
-    {permissions?.supported && <div className="computer-permission-actions">
-      {permissions.accessibility ? <span>辅助功能已授权</span>
-        : <button type="button" className="secondary-button" onClick={() => request('accessibility')}>授权辅助功能</button>}
-      {permissions.screen ? <span>屏幕录制已授权</span>
-        : <button type="button" className="secondary-button" onClick={() => request('screen')}>授权屏幕录制</button>}
-    </div>}
-    {permissions?.supported && (!permissions.accessibility || !permissions.screen) &&
-      <p className="dialog-note">也可以在「系统设置 → 隐私与安全性」给 Rainbow Mates 授权。屏幕录制授权后可能需要重启应用。</p>}
-  </div>
-}
-
-function ThreadFields({ data, update, defaultDirectory, computerAvailable, onError }) {
+function ThreadFields({ data, update, defaultDirectory, onError }) {
   return <>
     <label>会话名称<input required maxLength={60} value={data.name} onChange={event => update('name', event.target.value)} placeholder="比如：发布计划" /></label>
     <label>会话详情<textarea rows={3} maxLength={4000} value={data.description} onChange={event => update('description', event.target.value)}
@@ -348,17 +258,14 @@ function ThreadFields({ data, update, defaultDirectory, computerAvailable, onErr
     <label>工作目录<span className="path-input"><input value={data.cwd} onChange={event => update('cwd', event.target.value)}
       placeholder="默认目录" title={data.cwd || defaultDirectory} />
       <IconButton icon={Folder} label="选择工作目录" onClick={() => choosePath('directory', value => update('cwd', value), onError)} /></span></label>
-    <label className="check-label"><input type="checkbox" disabled={!data.cwd} checked={Boolean(data.cwd && data.writeAccess)} onChange={event => update('writeAccess', event.target.checked)} />允许写入工作目录</label>
-    <label className="check-label"><input type="checkbox" checked={data.autoHandoff !== false} onChange={event => update('autoHandoff', event.target.checked)} />允许 Agent 直接交接</label>
-    {computerAvailable && <>
-      <label className="check-label"><input type="checkbox" checked={data.computerUse === true}
-        onChange={event => update('computerUse', event.target.checked)} />允许 Computer Use</label>
-      {data.computerUse && <ComputerPermissions onError={onError} />}
-    </>}
+    <label className="check-label"><input type="checkbox" disabled={!data.cwd} checked={Boolean(data.cwd && data.writeAccess)} onChange={event => update('writeAccess', event.target.checked)} />
+      <span>允许写入工作目录<small>角色执行任务时仍受 Partner Server 的目录和写入权限设置约束。</small></span>
+    </label>
   </>
 }
 
 function RoleChoices({ roles, roleIds, onChange }) {
+  if (!roles.length) return <p className="dialog-note">连接 Partner Server 并添加角色后，即可选择成员。</p>
   return <div className="role-picker">
     {roles.map(role => <label key={role.id} className="role-choice">
       <Avatar role={role} size="small" />
@@ -369,13 +276,13 @@ function RoleChoices({ roles, roleIds, onChange }) {
   </div>
 }
 
-function ThreadDialog({ roles, groupId, defaultDirectory, computerAvailable, close, onSaved }) {
-  const [data, setData] = useState({ name: '', description: '', cwd: '', roleIds: roles.map(role => role.id), writeAccess: false, autoHandoff: true })
+function ThreadDialog({ roles, groupId, defaultDirectory, close, onSaved }) {
+  const [data, setData] = useState({ name: '', description: '', cwd: '', roleIds: roles.map(role => role.id), writeAccess: false })
   const { error, busy, save, setError } = useSave(onSaved)
   const update = (name, value) => setData(prev => ({ ...prev, [name]: value }))
   return <Dialog title="新建会话" close={close}>
     <form className="stack" onSubmit={event => save(event, 'room', { ...data, groupId })}>
-      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} computerAvailable={computerAvailable} onError={setError} />
+      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
       <fieldset>
         <legend>会话成员</legend>
         <RoleChoices roles={roles} roleIds={data.roleIds} onChange={value => update('roleIds', value)} />
@@ -419,32 +326,34 @@ function ProfileSettings({ profile, name, avatar, onName, onAvatar, busy, onErro
   </fieldset>
 }
 
-function storageSize(bytes) {
-  if (!Number.isFinite(bytes)) return '暂不可用'
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KB'
-  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MB'
-  return (bytes / 1024 ** 3).toFixed(2) + ' GB'
-}
-
-function SettingsDialog({ settings, runtimes, memory, close }) {
-  const [data, setData] = useState(settings)
+function SettingsDialog({ settings, partner, close }) {
+  const savedUrl = partner?.url || ''
+  const [partnerUrl, setPartnerUrl] = useState(savedUrl)
+  const [partnerApiKey, setPartnerApiKey] = useState('')
   const [name, setName] = useState(settings.profile?.name || '')
   const [avatar, setAvatar] = useState(undefined)
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [picking, setPicking] = useState(false)
   const [error, setError] = useState('')
   const theme = appTheme(settings.theme)
-  const update = (name, value) => setData(prev => ({ ...prev, [name]: value }))
+  const sameServer = partnerUrl.trim() === savedUrl
   async function save(event) {
     event.preventDefault()
-    if (busy || picking) return
+    if (busy || picking || refreshing) return
     setBusy(true)
     setError('')
     try {
-      await api.saveSettings({ profile: { name, avatar }, codexPath: data.codexPath || '', deepseekPath: data.deepseekPath || '' })
+      await api.saveSettings({ profile: { name, avatar }, partnerUrl: partnerUrl.trim(), partnerApiKey: partnerApiKey.trim() })
       close()
     } catch (failure) { setError(errorText(failure)) } finally { setBusy(false) }
+  }
+  async function refresh() {
+    setRefreshing(true)
+    setError('')
+    try { await api.run('partnerRefresh') }
+    catch (failure) { setError(errorText(failure)) }
+    finally { setRefreshing(false) }
   }
   function changeTheme(event) {
     setError('')
@@ -464,24 +373,27 @@ function SettingsDialog({ settings, runtimes, memory, close }) {
           </label>)}
         </div>
       </fieldset>
-      <fieldset className="stack" disabled={busy}>
-        <legend>运行时</legend>
-        <p className="dialog-note">沿用 Codex 和 DSH 现有的登录。留空时自动查找已安装的客户端。</p>
-        {runtimes.map(runtime => {
-          const key = runtime.type + 'Path'
-          return <label key={key}>{runtimeLabel[runtime.type]} 可执行文件<span className="path-input">
-            <input value={data[key]} onChange={e => update(key, e.target.value)} placeholder={runtime.path || '未找到，请选择文件'} />
-            <IconButton icon={Folder} label={'选择 ' + runtimeLabel[runtime.type] + ' 可执行文件'} onClick={() => choosePath('file', value => update(key, value), setError)} />
-          </span></label>
-        })}
+      <fieldset className="stack" disabled={busy || refreshing}>
+        <legend>Partner Server</legend>
+        <p className="partner-status dialog-note" role="status">
+          <i className={partner?.connected ? 'green-dot' : 'muted-dot'} />
+          {refreshing ? '正在连接…' : partnerStatus(partner)}
+          {partner?.error && !refreshing && ' · ' + partner.error}
+        </p>
+        <label>服务地址<input type="url" value={partnerUrl} onChange={event => setPartnerUrl(event.target.value)}
+          placeholder="http://127.0.0.1:47821" autoComplete="off" spellCheck={false} /></label>
+        <label>API key<input type="password" value={partnerApiKey} onChange={event => setPartnerApiKey(event.target.value)}
+          placeholder={partner?.configured && sameServer ? '留空保留已保存的 API key' : '输入服务的 API key'} autoComplete="off" /></label>
+        <div className="partner-actions">
+          <button type="button" className="secondary-button" disabled={!partner?.configured || !sameServer || Boolean(partnerApiKey)}
+            onClick={refresh}><RefreshCw size={14} />重新连接</button>
+          <button type="button" className="secondary-button" disabled={!savedUrl}
+            onClick={() => api.run('partnerAdmin').catch(failure => setError(errorText(failure)))}>
+            <ExternalLink size={14} />管理角色
+          </button>
+        </div>
       </fieldset>
-      {memory && <fieldset className="stack">
-        <legend>角色记忆</legend>
-        <p className="dialog-note" role="status">{memory.error ? '部分功能暂不可用 · ' + memory.error
-          : memory.working ? '正在整理记忆' : '就绪'}{memory.pending ? ' · ' + memory.pending + ' 条经历待处理' : ''}</p>
-        <p className="dialog-note">记忆数据 {storageSize(memory.dataBytes)} · 内置模型 {storageSize(memory.modelBytes)}</p>
-      </fieldset>}
-      <FormFooter error={error} close={close} label="保存" busy={busy || picking} />
+      <FormFooter error={error} close={close} label="保存" busy={busy || picking || refreshing} />
     </form>
   </Dialog>
 }
@@ -491,7 +403,7 @@ function BranchLinks({ parentId, threads, selectedId, select, openMenu, depth = 
     <React.Fragment key={thread.id}>
       <button className={'room-link branch-link ' + (selectedId === thread.id ? 'current-branch' : '')}
         style={{ '--branch-indent': Math.min(depth, 4) * 10 + 'px' }} onClick={() => select(thread.id)} onContextMenu={event => openMenu(event, thread)}
-        aria-current={selectedId === thread.id ? 'page' : undefined}><Reply size={14} /><span>{thread.name}</span>{thread.unread && <i className="unread-dot" aria-label="有未读消息" />}</button>
+        aria-current={selectedId === thread.id ? 'page' : undefined}><Reply size={14} /><span>{thread.name}{thread.pendingDeletion && ' · 待删除'}</span>{thread.unread && <i className="unread-dot" aria-label="有未读消息" />}</button>
       <BranchLinks parentId={thread.id} threads={threads} selectedId={selectedId} select={select} openMenu={openMenu} depth={depth + 1} />
     </React.Fragment>)
 }
@@ -502,7 +414,6 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
   const room = byId(state.threads, state.activeThreadId)
   let root = room
   while (root?.parentId) root = byId(state.threads, root.parentId)
-  const ready = state.runtimes.filter(item => item.available).length
   const select = id => {
     command('select', { threadId: id })
     navigate('chat')
@@ -582,7 +493,7 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
                   <button className={'room-link ' + (selected ? 'selected' : '')} onClick={() => select(thread.id)} onContextMenu={event => openMenu(event, thread)}
                     aria-current={page === 'chat' && room?.id === thread.id ? 'page' : undefined}
                     draggable={thread.kind !== 'direct'} onDragStart={event => startDrag(event, threadDragType, thread.id, group.id)} onDragEnd={clearDrag}>
-                    <span className="room-link-text"><span>{thread.name}</span>{thread.messages.findLast(message => message.text && (!message.author || message.status === 'done')) && (() => {
+                    <span className="room-link-text"><span>{thread.name}{thread.pendingDeletion && ' · 待删除'}</span>{thread.messages.findLast(message => message.text && (!message.author || message.status === 'done')) && (() => {
                       const last = thread.messages.findLast(message => message.text && (!message.author || message.status === 'done'))
                       return <small>{last.author ? byId(state.roles, last.author.id)?.name || last.author.name : state.settings.profile?.name || '你'}：{last.text.replace(/\s+/g, ' ')}</small>
                     })()}</span>{hasUnread(thread) ? <i className="unread-dot" aria-label="有未读消息" /> : selected && <span className="nav-dot" />}
@@ -595,9 +506,9 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
         })}
       </nav>
     </div>
-    <button className="runtime-link" onClick={() => { show({ type: 'settings' }); close() }}>
-      <span className="runtime-icon"><Monitor size={17} /></span>
-      <span><strong>运行时设置</strong><small><i className={ready ? 'green-dot' : 'muted-dot'} />{ready} / 2 就绪</small></span>
+    <button className="partner-link" onClick={() => { show({ type: 'settings' }); close() }}>
+      <span className="partner-link-icon"><Server size={17} /></span>
+      <span><strong>Partner Server</strong><small><i className={state.partner?.connected ? 'green-dot' : 'muted-dot'} />{partnerStatus(state.partner)}</small></span>
       <ChevronRight size={16} />
     </button>
   </aside>
@@ -711,8 +622,7 @@ function QuoteContent({ message, roles, user }) {
   return <span className="quote-content"><strong>{name}</strong><span>{message.text.replace(/\s+/g, ' ').slice(0, 180)}</span></span>
 }
 
-function Message({ message, draft, thread, roles, user, onReply, onInvite, onView, onConversation, onMember, onMemberMenu }) {
-  const [show, toggle] = useState(false)
+function Message({ message, draft, thread, roles, user, onReply, onView, onConversation, onMember, onMemberMenu }) {
   const { author, status } = message
   const working = status === 'running' || status === 'queued'
   const error = status === 'error' || status === 'stopped'
@@ -721,9 +631,7 @@ function Message({ message, draft, thread, roles, user, onReply, onInvite, onVie
   const currentModel = currentRole?.modelInfo
   const canAct = !working && !error
   const receivers = (message.targetIds || []).map(id => byId(roles, id)?.name).filter(Boolean)
-  const assignable = (thread.kind === 'direct' ? [] : thread.roleIds).filter(id => id !== author?.id).map(id => byId(roles, id)).filter(Boolean)
-  const handoff = byId(roles, message.handoffTo)
-  const associatedTaskId = message.taskId || message.taskThreadId || (!message.handoffFrom && message.relatedTaskId)
+  const associatedTaskId = message.taskId || message.taskThreadId || message.relatedTaskId
   const task = author && canAct && associatedTaskId && byId(thread.tasks || [], associatedTaskId)
   const taskThread = task && thread.messages.some(run => run.taskId === task.id && run.author?.id === author.id) ? task : null
   const quoted = message.replyToId && byId(thread.messages, message.replyToId)
@@ -750,24 +658,12 @@ function Message({ message, draft, thread, roles, user, onReply, onInvite, onVie
       </div>
       {canAct && <div className="message-actions" role="group" aria-label="消息操作">
         <IconButton icon={Reply} label="回复此消息" onClick={onReply} />
-        {assignable.length > 0 && <div className="invite-wrap" onKeyDown={event => {
-          if (event.key === 'Escape' && show) {
-            toggle(false)
-            event.currentTarget.querySelector('button')?.focus()
-          }
-        }}>
-          <IconButton icon={Send} label="指定成员接手" onClick={() => toggle(!show)} aria-expanded={show} />
-          {show && <><button className="menu-dismiss" aria-label="关闭交接菜单" onClick={() => toggle(false)} />
-            <div className="pop-menu invite-menu"><span>交接给</span>{assignable.map(role =>
-              <button key={role.id} onClick={() => { toggle(false); onInvite(role.id) }}><Avatar role={role} size="tiny" />{role.name}</button>)}</div></>}
-        </div>}
         {taskThread && <IconButton icon={ClipboardList} className="task-thread-button" label="查看任务线程" onClick={() => onView({
           kind: 'task', taskId: taskThread.id, memberId: author.id, name: taskThread.title,
         })} />}
       </div>}
       {receivers.length > 0 && <div className="delivery-receipt"><AtSign size={12} />{receivers.join('、')}</div>}
-      {message.handoffFrom && <div className="delivery-receipt"><Reply size={12} />接手来自 {message.handoffFrom} 的消息</div>}
-      {handoff && <div className="delivery-receipt"><Send size={12} />交接给 {handoff.name}</div>}
+      {!!message.recallingRoleIds?.length && <div className="delivery-receipt">{message.recallingRoleIds.map(id => byId(roles, id)?.name || id).join('、')}正在核对先前收到的消息。</div>}
       {message.taskError && <div className="delivery-receipt note-error"><CircleAlert size={12} />{message.taskError}</div>}
     </div>
   </article>
@@ -792,8 +688,7 @@ function ComposerReferenceCard({ threadId, item, remove }) {
   const image = item.kind === 'file' && mime.startsWith('image/')
   const extension = /\.([a-z0-9]{1,12})$/iu.exec(filename)?.[1].toUpperCase()
   const kind = image ? '图片' : mime.startsWith('video/') ? '视频' : mime.startsWith('audio/') ? '音频' : '文件'
-  const type = item.kind === 'file' ? [extension, kind].filter(Boolean).join(' ') : item.kind === 'directory' ? '目录'
-    : [item.kind === 'skill' ? 'Skill' : 'Plugin', runtimeLabel[item.runtime]].filter(Boolean).join(' · ')
+  const type = item.kind === 'directory' ? '目录' : [extension, kind].filter(Boolean).join(' ')
   const Icon = referenceIcons[item.kind] || fileIcon(filename, mime)
   return <li className="composer-attachment" title={filename}>
     <div className="attachment-preview" aria-hidden="true">
@@ -811,24 +706,9 @@ const referenceOptions = [
   { id: 'choose-directory', kind: 'directory', pick: true, name: '选择目录…' },
 ]
 
-function composerReferenceGroups(mode, query, roles, threads, activeThread, workspace, catalogs) {
+function composerReferenceGroups(mode, query, roles, threads, activeThread, workspace) {
   const term = query.trim().toLocaleLowerCase()
   const matches = (...fields) => !term || fields.some(field => field?.toLocaleLowerCase().includes(term))
-  const skills = catalogs.skill?.items || []
-  const plugins = catalogs.plugin?.items || []
-  const toolsOnly = mode === '$' || mode === '/'
-  const ownership = toolsOnly ? new Map(plugins.map(item => [item.runtime + ':' + item.key, item])) : new Map()
-  const owningPlugin = item => ownership.get(item.runtime + ':' + item.pluginKey)
-  const matchesTool = item => matches(item.name, item.skillName, item.description, item.key)
-  const standalone = skills.filter(item => !owningPlugin(item) && matchesTool(item))
-  const pluginItems = plugins.flatMap(plugin => {
-    const ownMatch = matchesTool(plugin)
-    if (!toolsOnly) return ownMatch ? [plugin] : []
-    const children = skills.filter(skill => owningPlugin(skill) === plugin && (ownMatch || matchesTool(skill)))
-    return [...(ownMatch ? [plugin] : []), ...children.map(skill => ({ ...skill, pluginName: plugin.name }))]
-  })
-  const toolGroups = [{ label: 'Skill', items: standalone }, { label: 'Plugin', items: pluginItems }]
-  if (toolsOnly) return toolGroups
   const workspaceSearch = mode === '@' ? term.split('/').at(-1) : null
   const files = workspaceSearch === null ? [] : (workspace || []).filter(item => item.name.toLocaleLowerCase().includes(workspaceSearch))
     .slice(0, 20).map(item => ({
@@ -837,14 +717,14 @@ function composerReferenceGroups(mode, query, roles, threads, activeThread, work
   const paths = { label: '文件和目录', items: [
     ...files, ...referenceOptions.filter(item => matches(item.name, item.kind, item.kind === 'directory' ? '文件夹' : '文件')),
   ] }
-  if (mode !== '@') return [paths, ...toolGroups]
+  if (mode !== '@') return [paths]
   const members = roles.filter(role => matches(role.name, role.label)).map(role => ({ ...role, kind: 'member' }))
   const conversations = threads.filter(thread => thread.id !== activeThread && matches(thread.name))
     .sort(byActivity).map(thread => ({ id: 'conversation:' + thread.id, name: thread.name, description: thread.description, kind: 'conversation' }))
-  return [{ label: '成员', items: members }, { label: '其他会话', items: conversations }, ...toolGroups, paths]
+  return [{ label: '成员', items: members }, { label: '其他会话', items: conversations }, paths]
 }
 
-function ReferencePicker({ groups, active, id, query, onQuery, onChoose, onClose, onKeyDown, catalogs }) {
+function ReferencePicker({ groups, active, id, query, onQuery, onChoose, onClose, onKeyDown }) {
   const element = useRef(null)
   useEffect(() => {
     const closeOutside = event => {
@@ -856,8 +736,6 @@ function ReferencePicker({ groups, active, id, query, onQuery, onChoose, onClose
   useEffect(() => {
     element.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
   }, [active])
-  const loading = !catalogs.skill || !catalogs.plugin
-  const error = catalogs.skill?.error || catalogs.plugin?.error
   const empty = groups.every(group => group.items.length === 0)
   return <div className="pop-menu reference-picker" ref={element} aria-label="插入引用">
     {onQuery && <input aria-label="搜索引用" placeholder="搜索引用" value={query}
@@ -869,20 +747,18 @@ function ReferencePicker({ groups, active, id, query, onQuery, onChoose, onClose
         <span aria-hidden="true" className="reference-group-heading">{label}</span>
         {items.map(item => {
           const Icon = referenceIcons[item.kind] || (item.kind === 'conversation' ? MessageSquare : fileIcon(item.path || item.name))
-          const detail = item.pluginName || item.description
+          const detail = item.description
           return <button type="button" role="option" tabIndex={-1} key={item.id} id={id + '-' + item.id}
-            aria-selected={item.id === active} className={item.pluginName ? 'plugin-skill-option' : undefined}
+            aria-selected={item.id === active}
             title={item.path || item.key || detail} onMouseDown={event => event.preventDefault()} onClick={() => onChoose(item)}>
             {item.kind === 'member' ? <Avatar role={item} size="tiny" /> : <Icon size={15} aria-hidden="true" />}
             <span className="reference-result-name"><strong>{item.name}</strong>{detail && <small>{detail}</small>}</span>
-            {item.kind === 'member' ? <RoleModelBadge role={item} /> : item.runtime && <span className="reference-runtime">{runtimeLabel[item.runtime]}</span>}
+            {item.kind === 'member' && <RoleModelBadge role={item} />}
           </button>
         })}
       </div>)}
     </div>
-    {loading && <div role="status" className="reference-picker-note">正在读取 Skill 和 Plugin…</div>}
-    {error && <div role="status" className="reference-picker-note">{error}</div>}
-    {!loading && !error && empty && <div className="reference-picker-note">没有匹配的引用</div>}
+    {empty && <div className="reference-picker-note">没有匹配的引用</div>}
   </div>
 }
 
@@ -899,39 +775,21 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
   const [referenceMenu, setReferenceMenu] = useState(false)
   const [referenceError, setReferenceError] = useState('')
   const ref = useRef()
-  const [catalogs, setCatalogs] = useState({})
-  const catalogRequests = useRef(null)
   const [workspace, setWorkspace] = useState(null)
   const [manualQuery, setManualQuery] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const listId = useId()
   const candidate = referenceTrigger(text, caret)
-  const trigger = candidate && !(dismissed?.start === candidate.start && dismissed.symbol === candidate.symbol)
+  const trigger = candidate?.symbol === '@' && !(dismissed?.start === candidate.start && dismissed.symbol === candidate.symbol)
     && !inlineReferences.some(span => span.start <= candidate.start && candidate.start < span.end) ? candidate : null
   const mode = referenceMenu ? 'manual' : trigger?.symbol
   const query = referenceMenu ? manualQuery : trigger?.query || ''
   const workspaceDirectory = mode === '@' && query.includes('/') ? query.trim().slice(0, query.trim().lastIndexOf('/')) : ''
   const groups = mode ? composerReferenceGroups(mode, query, roles, threads, thread.id,
-    workspace?.path === workspaceDirectory ? workspace.entries : [], catalogs) : []
+    workspace?.path === workspaceDirectory ? workspace.entries : []) : []
   const options = groups.flatMap(group => group.items)
   const selected = options.find(item => item.id === selectedId) || options[0]
   const pickerOpen = Boolean(mode)
-  const catalogScope = thread.cwd + '|' + thread.roleIds.join(',')
-  useEffect(() => {
-    if (!pickerOpen) return
-    let live = true
-    const kinds = ['skill', 'plugin']
-    if (catalogRequests.current?.scope !== catalogScope || Date.now() - catalogRequests.current.startedAt > 30_000) {
-      catalogRequests.current = { scope: catalogScope, startedAt: Date.now(), requests: Object.fromEntries(kinds.map(kind => [
-        kind, api.referenceList(thread.id, kind).then(items => ({ items })).catch(failure => ({ error: errorText(failure) })),
-      ])) }
-      setCatalogs({})
-    }
-    for (const kind of kinds) void catalogRequests.current.requests[kind].then(result => {
-      if (live) setCatalogs(previous => ({ ...previous, [kind]: result }))
-    })
-    return () => { live = false }
-  }, [pickerOpen, thread.id, catalogScope])
   useEffect(() => {
     if (mode !== '@') return
     let live = true
@@ -976,7 +834,6 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
     const before = current.slice(0, start)
     const padding = value && before && !/\s$/u.test(before) && !range ? ' ' : ''
     const next = before + padding + value + current.slice(end)
-    if (next.length > editor.maxLength) return
     const position = start + padding.length + value.length
     setInlineReferences(spans => {
       const updated = rebaseReferences(current, next, spans)
@@ -1025,9 +882,8 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
         setReferenceError('每条消息最多引用 8 项。')
         return
       }
-      const symbol = item.kind === 'conversation' ? '@' : range?.symbol || '$'
       setReferenceError('')
-      replaceDraft(symbol + inlineReferenceName(item.name) + ' ', range, item, symbol)
+      replaceDraft('@' + inlineReferenceName(item.name) + ' ', range, item, '@')
     } catch (failure) {
       setReferenceError(errorText(failure))
     }
@@ -1101,6 +957,8 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
         if (quote) clearQuote(quote.id)
         ref.current?.focus()
       }
+    } catch (failure) {
+      setReferenceError(errorText(failure))
     } finally { sendingRef.current = false; setSending(false) }
   }
   return <div className="composer-area">
@@ -1115,11 +973,11 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
           setReferenceError('')
         }} />)}
       </ul>}
-      {pickerOpen && <ReferencePicker groups={groups} id={listId} active={selected?.id} catalogs={catalogs} query={manualQuery}
+      {pickerOpen && <ReferencePicker groups={groups} id={listId} active={selected?.id} query={manualQuery}
         onQuery={referenceMenu ? value => { setManualQuery(value); setSelectedId('') } : undefined}
         onClose={closeReferences} onChoose={chooseReference} onKeyDown={onPickerKeyDown} />}
-      <textarea aria-label="消息" ref={ref} rows={1} maxLength={24000} value={text}
-        placeholder={task && !task.roleId ? '用 @ 指定接手成员，再补充要求…' : '说点什么，或用 @、$、/ 插入引用…'}
+      <textarea aria-label="消息" ref={ref} rows={1} value={text}
+        placeholder={thread.kind === 'direct' ? '说点什么…' : '发到群里，或用 @ 提醒成员…'}
         aria-expanded={pickerOpen} aria-controls={pickerOpen ? listId : undefined}
         aria-activedescendant={selected ? listId + '-' + selected.id : undefined}
         onChange={event => updateDraft(event.target.value, event.target.selectionStart)}
@@ -1166,20 +1024,20 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
   </div>
 }
 
-function SessionSettings({ thread, defaultDirectory, computerAvailable, close }) {
+function SessionSettings({ thread, defaultDirectory, close }) {
   const [fields, setFields] = useState({})
   const { error, busy, save, setError } = useSave(close)
   const data = { ...thread, ...fields }
   const update = (name, value) => setFields(previous => ({ ...previous, [name]: value }))
   return <Dialog title="会话设置" close={close}>
     <form className="stack" onSubmit={event => save(event, 'threadSettings', { threadId: thread.id, ...fields })}>
-      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} computerAvailable={computerAvailable} onError={setError} />
+      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
       <FormFooter error={error} close={close} label="保存设置" busy={busy || thread.busy} />
     </form>
   </Dialog>
 }
 
-function MembersPanel({ thread, roles, show, onView, open, onMember }) {
+function MembersPanel({ thread, roles, show, open, onMember }) {
   return <div className="members-shell" inert={!open}>
     <aside id="members-panel" className="members-panel" aria-label="会话成员">
       {thread.kind !== 'direct' && <button type="button" className="secondary-button add-member" onClick={() => show({ type: 'threadRoles', threadId: thread.id })}>
@@ -1189,20 +1047,17 @@ function MembersPanel({ thread, roles, show, onView, open, onMember }) {
         {roles.map(role => {
           const model = role.modelInfo
           const configured = model && !model.unavailable && !model.needsEffort
-          return <div className="member-tile" key={role.id}>
-            <button className={'character-card ' + role.type}
-              onClick={event => onMember(event.currentTarget, role)} aria-label={'查看 ' + role.name + ' 的资料'}>
-              <div className="card-halo" aria-hidden="true" />
-              <div className="character-info"><RuntimeBadge role={role} /><strong>{role.name}</strong><span>{role.label}</span>
-                <span className="character-model" title={model?.id}>{model?.unavailable ? '所选模型不可用' : model?.label || '待选择模型'}</span>
-                {model?.needsEffort && <span className="character-effort">待选择推理强度</span>}
-                {configured && model.effort && <span className="character-effort">推理强度 {effortLabel(model.effort)}</span>}
-                <RoleStatus role={role} />
-              </div>
-              <img src={art(role.type, role.form)} className={role.form} alt="" />
-            </button>
-            <IconButton className="member-edit" icon={PencilLine} label={'编辑 ' + role.name} onClick={() => show({ type: 'role', role })} />
-          </div>
+          return <button type="button" className={'character-card ' + role.type} key={role.id}
+            onClick={event => onMember(event.currentTarget, role)} aria-label={'查看 ' + role.name + ' 的资料'}>
+            <div className="card-halo" aria-hidden="true" />
+            <div className="character-info"><RuntimeBadge role={role} /><strong>{role.name}</strong><span>{role.label}</span>
+              <span className="character-model" title={model?.id}>{model?.unavailable ? '所选模型不可用' : model?.label || '待选择模型'}</span>
+              {model?.needsEffort && <span className="character-effort">待选择推理强度</span>}
+              {configured && model.effort && <span className="character-effort">推理强度 {effortLabel(model.effort)}</span>}
+              <RoleStatus role={role} />
+            </div>
+            <img src={art(role.type, role.form)} className={role.form} alt="" />
+          </button>
         })}
         {!roles.length && <p className="settings-empty">暂无成员</p>}
       </div>
@@ -1215,19 +1070,31 @@ function RoleStatus({ role }) {
   return <small className="role-status"><i className={dot} />{roleStatus[role.status]}</small>
 }
 
-function RoleLibrary({ roles, show }) {
+function RoleLibrary({ roles, partner, show, onMember, sidebarAction }) {
+  const [refreshing, setRefreshing] = useState(false)
   return <main className="library">
-    <header className="library-head"><div><h1>我的角色</h1><p>设置角色的名字、分工和性格。</p></div>
-      <button className="primary-button" onClick={() => show({ type: 'role' })}><Plus size={16} />创建角色</button>
+    <header className="library-head"><div><h1>角色</h1><p>Partner Server {partnerStatus(partner)}</p></div>
+      {partner?.configured ? <div className="partner-actions">
+        <button type="button" className="secondary-button" disabled={refreshing} onClick={async () => {
+          setRefreshing(true)
+          try { await sidebarAction(() => api.run('partnerRefresh'), '角色已同步') }
+          finally { setRefreshing(false) }
+        }}><RefreshCw size={14} />{refreshing ? '正在同步…' : '同步角色'}</button>
+        <button type="button" className="secondary-button" onClick={() => sidebarAction(() => api.run('partnerAdmin'))}>
+          <ExternalLink size={14} />管理角色
+        </button>
+      </div> : <button type="button" className="primary-button" onClick={() => show({ type: 'settings' })}>连接服务</button>}
     </header>
     <div className="library-grid">
-      {roles.map(role => <button className={'library-card ' + role.type} key={role.id} onClick={() => show({ type: 'role', role })} aria-label={'编辑 ' + role.name}>
+      {roles.map(role => <button type="button" className={'library-card ' + role.type} key={role.id}
+        onClick={event => onMember(event.currentTarget, role)} aria-label={'查看 ' + role.name + ' 的资料'}>
         <div className="library-art"><img src={art(role.type, role.form)} alt="" /><span className="form-pill"><Images size={13} />{role.form === 'chibi' ? 'Q 版' : '立绘'}</span></div>
         <div className="library-info"><div><strong>{role.name}</strong>
           <RoleModelBadge role={role} />
         </div><span>{role.label}</span><RoleStatus role={role} />
           {role.personality && <p>{role.personality}</p>}</div>
       </button>)}
+      {!roles.length && <p className="settings-empty">{partner?.connected ? '服务上还没有角色。' : '连接服务后可查看角色。'}</p>}
     </div>
   </main>
 }
@@ -1310,14 +1177,14 @@ function Chat({ state, thread, command, drafts, error, membersOpen, contentOpen,
         {messages.map(message => <Message key={message.id} message={message} draft={drafts[message.id]} thread={thread} roles={state.roles} user={user} onView={onView} onMember={onMember}
           onMemberMenu={openMemberMenu}
           onConversation={id => command('select', { threadId: id })}
-          onReply={() => { onTask(null); setReplyToId(message.id) }}
-          onInvite={roleId => command('inviteReply', { threadId: thread.id, messageId: message.id, roleId })} />)}
+          onReply={() => { onTask(null); setReplyToId(message.id) }} />)}
       </section>}
     </div>
     {!atBottom && <button type="button" className="jump-latest" onClick={moveToBottom}><ArrowDown size={15} />回到最新</button>}
+    {thread.pendingDeletion ? <p className="retirement-status" role="status">{thread.pendingDeletion}</p> :
     <Composer thread={thread} roles={roles} threads={state.threads} user={user} fill={fill} error={error} command={command} attachment={attachment} onAttachmentHandled={onAttachmentHandled} composerRef={composer}
       task={byId(thread.tasks || [], taskId)} clearTask={() => onTask(null)}
-      quote={byId(thread.messages, replyToId)} clearQuote={id => setReplyToId(current => current === id ? null : current)} />
+      quote={byId(thread.messages, replyToId)} clearQuote={id => setReplyToId(current => current === id ? null : current)} />}
     {memberMenu && menuRole && <ContextMenu menu={memberMenu} close={closeMemberMenu} label={menuRole.name + '的头像菜单'}>
       {canMention && <button type="button" role="menuitem" onClick={() => {
         closeMemberMenu()
@@ -1476,14 +1343,15 @@ function App() {
       {sidebar && <button className="sidebar-scrim" aria-label="关闭会话导航" onClick={() => setSidebar(false)} />}
       <SideBar state={state} page={page} navigate={setPage} show={show} command={command} sidebarAction={sidebarAction}
         openMenu={openMenu} close={() => setSidebar(false)} />
-      {page === 'roles' ? <RoleLibrary roles={state.roles} show={show} /> : thread ? <React.Fragment key={thread.id}>
+      {page === 'roles' ? <RoleLibrary roles={state.roles} partner={state.partner} show={show} onMember={openMember} sidebarAction={sidebarAction} />
+        : thread ? <React.Fragment key={thread.id}>
         <Chat state={state} thread={thread} command={command} drafts={drafts} error={error} onView={openContent} onMember={openMember}
           membersOpen={membersOpen} contentOpen={contentOpen} toggleMembers={() => setMembers(!membersOpen)}
           toggleContent={() => updatePanel(current => ({ ...current, open: !current.open }))}
           attachment={attachment?.threadId === thread.id ? attachment : null} onAttach={addAttachment}
           taskId={followUp?.threadId === thread.id ? followUp.id : null} onTask={selectTask}
           onAttachmentHandled={request => setAttachment(current => current === request ? null : current)} />
-        <MembersPanel thread={thread} roles={roles} show={show} onView={openContent} open={membersOpen} onMember={openMember} />
+        <MembersPanel thread={thread} roles={roles} show={show} open={membersOpen} onMember={openMember} />
         {contentOpen && <ContentPanel thread={contentThread} roles={state.roles} drafts={drafts} tabs={panel.tabs}
           active={panel.active} onSelect={id => updatePanel(current => ({ ...current, active: id }))} onView={openContent} onTabClose={closeTab} onTask={selectTask}
           suspended={Boolean(dialog || menu || memberCard || sidebar)}
@@ -1492,6 +1360,10 @@ function App() {
     </div>
     {sidebarFeedback && <div className={'sidebar-feedback' + (sidebarFeedback.error ? ' failed' : '')}
       role={sidebarFeedback.error ? 'alert' : 'status'}>{sidebarFeedback.text}</div>}
+    {!sidebarFeedback && state.deletionNotice && <div className="sidebar-feedback retirement-receipt" role="status">
+      <span>{state.deletionNotice.text}</span>
+      <IconButton icon={X} label="关闭删除结果" onClick={() => command('dismissDeletionNotice', {id:state.deletionNotice.id})} />
+    </div>}
     {menu && <SidebarContextMenu menu={menu} close={closeMenu} direct={menuThread?.kind === 'direct'} canMove={menuThread && menuThread.kind !== 'direct' && !menuThread.parentId && state.threadGroups.filter(group => group.id !== DIRECT_THREAD_GROUP).length > 1} choose={type => {
       closeMenu()
       if (type === 'copyThreadId') {
@@ -1503,8 +1375,7 @@ function App() {
     }} />}
     {memberCard && byId(state.roles, memberCard.roleId) && <MemberCard card={memberCard} role={byId(state.roles, memberCard.roleId)} close={closeMember}
       onMessage={async roleId => { await api.run('direct', { roleId }); setPage('chat'); setSidebar(false) }} />}
-    {dialog?.type === 'role' && <RoleDialog role={dialog.role} close={close} />}
-    {dialog?.type === 'settings' && <SettingsDialog settings={state.settings} runtimes={state.runtimes} memory={state.memory} close={close} />}
+    {dialog?.type === 'settings' && <SettingsDialog settings={state.settings} partner={state.partner} close={close} />}
     {dialog?.type === 'newGroup' && <GroupNameDialog close={close} />}
     {dialog?.type === 'renameGroup' && dialogGroup && !isBuiltinThreadGroup(dialogGroup.id) && <GroupNameDialog group={dialogGroup} close={close} />}
     {dialog?.type === 'deleteGroup' && dialogGroup && <DeleteGroupDialog group={dialogGroup} close={close} />}
@@ -1512,11 +1383,10 @@ function App() {
     {dialog?.type === 'renameThread' && dialogThread && <RenameThreadDialog thread={dialogThread} close={close} />}
     {dialog?.type === 'deleteThread' && dialogThread && <DeleteThreadDialog thread={dialogThread} close={close}
       hasReplies={state.threads.some(item => item.parentId === dialogThread.id)} />}
-    {dialog?.type === 'sessionSettings' && dialogThread && <SessionSettings thread={dialogThread} defaultDirectory={state.defaultDirectory}
-      computerAvailable={state.computerAvailable} close={close} />}
+    {dialog?.type === 'sessionSettings' && dialogThread && <SessionSettings thread={dialogThread} defaultDirectory={state.defaultDirectory} close={close} />}
     {dialog?.type === 'threadRoles' && dialogThread && <ThreadMembersDialog thread={dialogThread} roles={state.roles} close={close} />}
     {dialog?.type === 'room' && <ThreadDialog roles={state.roles} groupId={dialog.groupId} defaultDirectory={state.defaultDirectory}
-      computerAvailable={state.computerAvailable} close={close} onSaved={() => { close(); setPage('chat') }} />}
+      close={close} onSaved={() => { close(); setPage('chat') }} />}
   </div>
 }
 

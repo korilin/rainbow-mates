@@ -20,19 +20,23 @@ export function findMentions(text, roles) {
   return matches
 }
 
-export function directedMembers(text, roles) {
-  const explicit = [...new Set(findMentions(text, roles).map(item => item.roleId))]
-  const source = text.trim().toLowerCase()
+export function memberNames(roles, minLength = 2) {
   const names = new Map()
   for (const role of roles) {
     const full = role.name.toLowerCase()
     const short = full.replace(/^(?:codex|deepseek|dsh)\s+/u, '')
     const familiar = short.startsWith('小') && short.length >= 3 ? short.slice(1) : short
     for (const name of new Set([full, short, familiar])) {
-      if (name.length >= 2) names.set(name, names.has(name) ? null : role.id)
+      if (name.length >= minLength) names.set(name, names.has(name) ? null : role.id)
     }
   }
-  const entries = [...names].sort(([a], [b]) => b.length - a.length)
+  return [...names].sort(([a], [b]) => b.length - a.length)
+}
+
+export function directedMembers(text, roles) {
+  const explicit = [...new Set(findMentions(text, roles).map(item => item.roleId))]
+  const source = text.trim().toLowerCase()
+  const entries = memberNames(roles)
   const first = namedRequest(source, entries)
   const additional = source.split(/[,，;；。！？\n]/u).slice(1).flatMap(clause => namedRequest(clause.trim(), entries, false))
   return [...new Set([...explicit, ...first, ...additional])]

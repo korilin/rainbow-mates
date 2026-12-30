@@ -5,18 +5,18 @@
   "type": "module",
   "main": "desktop/main.mjs",
   "scripts": {
-    "start": "npm run build && npm run build:computer && electron .",
+    "start": "npm run build && electron .",
     "build": "vite build",
     "build:computer": "node scripts/build-computer.mjs",
     "test": "node --test",
     "package:mac": "node scripts/package-mac.mjs",
-    "setup:mac": "node scripts/prepare-signing.mjs && node scripts/prepare-model.mjs"
+    "setup:mac": "node scripts/prepare-signing.mjs",
+    "start:partner": "npm --prefix partner-server start",
+    "setup:partner-model": "node scripts/prepare-model.mjs"
   },
   "dependencies": {
     "@fontsource-variable/nunito": "^5.3.0",
-    "@huggingface/tokenizers": "0.2.0",
     "lucide-react": "^1.78.0",
-    "onnxruntime-node": "1.31.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",

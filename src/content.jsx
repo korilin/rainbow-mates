@@ -10,7 +10,7 @@ import { WorkspaceFiles } from './workspace-files.jsx'
 const api = window.rainbow
 const errorText = error => String(error?.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 export const workspaceTabId = 'work-directory'
-const taskStatus = { queued: '排队中', running: '进行中', done: '已完成', unassigned: '待认领', blocked: '前置未完成', error: '失败', stopped: '已停止' }
+const taskStatus = { queued: '排队中', running: '进行中', done: '已完成', unverified: '待核实', unassigned: '待认领', blocked: '前置未完成', error: '失败', stopped: '已停止', interrupted: '等待核实现状' }
 const eventStatus = { inProgress: '进行中', completed: '完成', failed: '失败', declined: '已拒绝', interrupted: '已中断' }
 const operationLabel = { add: '新增', update: '修改', delete: '删除' }
 const find = (items, id) => items?.find(item => item.id === id)
@@ -215,9 +215,27 @@ function Activity({ event, message, onView }) {
 }
 
 function TaskTimeline({ thread, task, memberId, roles, drafts, onView }) {
+  const [stopError,setStopError]=useState('')
+  const [reviewing,setReviewing]=useState(false)
+  const delivery=task.delivery?.version===task.version ? task.delivery : null
+  async function review(verdict) {
+    setReviewing(true)
+    setStopError('')
+    try {
+      await api.run('reviewTask',{threadId:thread.id,taskId:task.id,version:delivery.version,attemptId:delivery.attemptId,verdict})
+    } catch (error) { setStopError(errorText(error)) }
+    finally { setReviewing(false) }
+  }
   const runs = taskRuns(thread, task.id).filter(message => !memberId || message.author.id === memberId)
   const source = find(thread.messages, task.sourceMessageId)
   return <>
+    {['queued','running','interrupted'].includes(task.status) && <button type="button" onClick={()=>{
+      setStopError('')
+      api.run('stopTask',{threadId:thread.id,taskId:task.id}).catch(error=>setStopError(error.message))
+    }}>停止任务</button>}
+    {(task.error || stopError) && <p role="status">{stopError || task.error}</p>}
+    {task.activity?.map(event=><details key={event.id}><summary>{event.label || event.kind}</summary>
+      <pre>{event.output || event.text || event.status}</pre></details>)}
     {source?.text && !source.author && source.text !== task.instructions && <section className="task-scope">
       <strong>用户原始要求</strong><div className="bubble"><ContentMarkdown text={source.text} artifacts={source.artifacts}
         threadId={thread.id} messageId={source.id} onView={onView} /></div>
@@ -231,7 +249,15 @@ function TaskTimeline({ thread, task, memberId, roles, drafts, onView }) {
         {revision.at && <time>{time(revision.at)}</time>}<ContentMarkdown text={revision.instructions} onView={onView} />
       </div>)}
     </section>}
-    {!runs.length && <p className="content-empty">暂无执行记录。</p>}
+    {task.checkpoint?.result && !runs.some(run=>run.text===task.checkpoint.result) && <section className="task-scope">
+      <strong>本次交付</strong><div className="bubble"><ContentMarkdown text={task.checkpoint.result} onView={onView} /></div>
+    </section>}
+    {delivery?.review && <p role="status">{delivery.review.verdict==='accepted'?'收件人已接受本次交付':'收件人已退回本次交付'}</p>}
+    {delivery?.verification==='unverified' && !delivery.review && <div className="task-scope">
+      <button type="button" disabled={reviewing} onClick={()=>review('accepted')}>接受本次交付</button>
+      <button type="button" disabled={reviewing} onClick={()=>review('rejected')}>退回本次交付</button>
+    </div>}
+    {!runs.length && !task.checkpoint?.result && <p className="content-empty">暂无执行记录。</p>}
     {runs.map(message => {
       const author = find(roles, message.author.id)?.name || message.author.name
       const result = message.text || message.heldText || drafts[message.id]
@@ -261,7 +287,7 @@ function MemberContent({ thread, view, roles, drafts, onView, onTask }) {
     {task ? <>
       <div className="task-selection"><select aria-label="任务" value={task.id} onChange={event => setSelected(event.target.value)}>
         {tasks.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-      </select><small>{task.roleId !== view.memberId ? '已交接' : taskStatus[task.status]}</small>
+      </select><small>{taskStatus[task.status]}</small>
         <button className="secondary-button task-followup" type="button" onClick={() => onTask(task.id)}>追问</button></div>
       <TaskTimeline thread={thread} task={task} memberId={view.memberId} roles={roles} drafts={drafts} onView={onView} />
     </> : <p className="content-empty">这位成员在当前会话还没有任务。</p>}
@@ -274,7 +300,7 @@ function TaskContent({ thread, view, roles, drafts, onView, onTask }) {
   const member = find(roles, view.memberId)?.name || taskRuns(thread, task.id).find(run => run.author.id === view.memberId)?.author.name
   return <div className="content-body">
     <div className="content-document-heading"><strong>{task.title}</strong>
-      <small>{task.roleId === view.memberId ? taskStatus[task.status] : '已交接'}</small>
+      <small>{taskStatus[task.status]}</small>
       <button type="button" className="secondary-button task-followup" onClick={() => onTask(task.id)}>追问</button></div>
     {member && <p className="task-member-name">{member}</p>}
     <TaskTimeline thread={thread} task={task} memberId={view.memberId} roles={roles} drafts={drafts} onView={onView} />

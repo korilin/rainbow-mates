@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Partner Server · 角色管理</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script type="module" src="/admin.js"></script>
+</head>
+<body>
+  <canvas id="sky" aria-hidden="true"></canvas>
+  <header class="masthead">
+    <div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><ellipse cx="20" cy="20" rx="19" ry="7" transform="rotate(-32 20 20)"/><path fill="currentColor" d="M20 3Q22 18 34 20Q22 22 20 37Q18 22 6 20Q18 18 20 3Z"/><circle cx="31" cy="6" r="2" fill="currentColor"/></svg>Partner Server</div>
+    <nav id="views" aria-label="管理视图" hidden>
+      <button data-view="edit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13.5 7.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 4a4 4 0 0 1 0 7.6M18 15a4 4 0 0 1 3 4v2"/></svg>角色管理</button>
+      <button data-view="profile"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>角色近况</button>
+      <button data-view="runtime"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h5m4 0h9M3 17h10m4 0h4M12 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0"/></svg>运行时设置</button>
+    </nav>
+    <div class="session"><span>已连接</span><button id="disconnect" title="断开连接" aria-label="断开连接" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6m5-13 5 5-5 5m-6-5h11"/></svg></button></div>
+  </header>
+
+  <main class="shell">
+    <section id="connection" class="panel connection" aria-labelledby="connection-title">
+      <h1 id="connection-title">连接角色服务</h1>
+      <form id="connection-form" class="stack" autocomplete="off">
+        <label for="api-key">API key</label>
+        <input id="api-key" type="password" required autocomplete="off" spellcheck="false" autofocus>
+        <button class="primary" type="submit">连接</button>
+      </form>
+    </section>
+
+    <div id="workspace" data-view="edit" hidden>
+      <aside>
+        <section class="panel roster" aria-label="角色列表">
+          <div class="panel-heading"><h2>我的角色 <small id="role-count"></small></h2>
+            <button id="add-role" type="button" title="新建角色" aria-label="新建角色"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+          </div>
+          <ul id="role-list"></ul>
+          <p id="role-empty" class="quiet" hidden>暂无角色</p>
+        </section>
+        <section class="panel usage">
+          <div class="panel-heading"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 19V5m0 14h18M7 14l4-5 4 3 6-7"/></svg>推理用量</h2><small>UTC</small></div>
+          <div id="quota"></div>
+          <button id="service-link" type="button"><span id="health"></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+        </section>
+      </aside>
+      <div class="content">
+        <section class="panel editor" aria-labelledby="editor-title">
+          <div class="panel-heading hero">
+            <img id="hero-art" alt="">
+            <div><h1 id="editor-title">新建角色</h1><span id="role-meta"></span></div>
+            <button id="companion-open" class="secondary" type="button" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H4l1.6-3.2A8 8 0 1 1 20 11Z M9 11h.01M12 11h.01M15 11h.01"/></svg>同伴小窗</button>
+          </div>
+          <form id="role-form" class="stack">
+            <div class="field-grid">
+              <label>角色名<input name="name" maxlength="36" required></label>
+              <label>角色标签<input name="label" maxlength="40" required></label>
+              <label>运行时
+                <select name="type">
+                  <option value="codex">Codex</option>
+                  <option value="deepseek">DeepSeek Harness</option>
+                </select>
+              </label>
+              <label>形象
+                <select name="form">
+                  <option value="chibi">Q 版</option>
+                  <option value="standee">立绘</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-grid">
+              <label>模型
+                <select name="model" aria-describedby="model-status"></select>
+              </label>
+              <label>推理强度
+                <select name="effort"></select>
+              </label>
+            </div>
+            <p id="model-status" class="quiet" aria-live="polite"></p>
+            <label>角色设定<textarea placeholder="描述角色的个性、说话方式和偏好" name="personality" rows="3" maxlength="4000"></textarea></label>
+
+            <div class="form-actions">
+              <button id="delete-role" type="button" class="danger" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>删除角色</button>
+              <button class="primary" type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></svg>保存角色</button>
+            </div>
+          </form>
+        </section>
+
+      <section id="companion-profile" class="panel profile-panel" hidden aria-labelledby="profile-title">
+        <div class="panel-heading">
+          <h2 id="profile-title">角色近况</h2>
+          <button id="profile-refresh" class="secondary" type="button">刷新近况</button>
+        </div>
+        <p id="profile-status" class="quiet" role="status"></p>
+        <div id="companion-state"></div>
+        <details id="identity-editor" class="profile-settings">
+          <summary>身份、主动发言与安静时段</summary>
+          <form id="identity-form" class="stack">
+            <label>可对外表达的自我描述<textarea name="selfDescription" rows="2"></textarea></label>
+            <div class="field-grid">
+              <label>可对外表达的原则（每行一项）<textarea name="principles" rows="3"></textarea></label>
+              <label>可对外表达的兴趣与偏好（每行一项）<textarea name="interests" rows="3"></textarea></label>
+            </div>
+            <label>可对外谈论的长期目标（每行一项）<textarea name="publicLongTermGoals" rows="2"></textarea></label>
+            <label>私下的长期目标（每行一项）<textarea name="longTermGoals" rows="2"></textarea></label>
+            <div class="field-grid">
+              <label>平静时的情绪效价（−1 至 1）<input name="baselineValence" type="number" min="-1" max="1" step="any" required></label>
+              <label>平静时的唤醒度（0 至 1）<input name="baselineArousal" type="number" min="0" max="1" step="any" required></label>
+            </div>
+            <fieldset class="trait-fields"><legend>初始人格倾向（0 至 1）</legend>
+              <div class="field-grid">
+                <label>社交倾向<input name="sociability" type="number" min="0" max="1" step="any" required></label>
+                <label>开放性<input name="openness" type="number" min="0" max="1" step="any" required></label>
+                <label>坚持性<input name="persistence" type="number" min="0" max="1" step="any" required></label>
+              </div>
+            </fieldset>
+            <label class="inline-check"><input name="initiativeEnabled" type="checkbox">允许角色主动发消息和处理到期承诺</label>
+            <label class="inline-check"><input name="routineEnabled" type="checkbox">允许无消息时定时思考（会调用模型）</label>
+            <div class="field-grid">
+              <label>安静时段开始（小时）<input name="quietStart" type="number" min="0" max="23" required></label>
+              <label>安静时段结束（小时）<input name="quietEnd" type="number" min="0" max="23" required></label>
+            </div>
+            <label>时区<input name="timeZone" type="text" placeholder="Asia/Shanghai" required></label>
+            <p class="quiet">起止小时相同表示全天均可主动发言。</p>
+            <div class="form-actions"><button class="primary" type="submit">保存角色设置</button></div>
+          </form>
+        </details>
+      </section>
+
+      <section class="panel runtime-settings">
+        <h1>运行时设置</h1>
+        <div id="runtime-status" class="runtime-status" aria-live="polite"></div>
+        <form id="runtime-form" class="stack">
+          <div class="field-grid">
+            <label>Codex 可执行文件
+              <input name="codexPath" maxlength="4096" placeholder="留空时自动查找" autocomplete="off" spellcheck="false">
+            </label>
+            <label>DeepSeek Harness 可执行文件
+              <input name="deepseekPath" maxlength="4096" placeholder="留空时自动查找" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="form-actions"><button class="secondary" type="submit">保存路径</button></div>
+        </form>
+      </section>
+      </div>
+    </div>
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

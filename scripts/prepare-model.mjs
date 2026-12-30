@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { cachedModel, modelRevision, modelHash, modelWeights } from '../desktop/memory/encoder.mjs'
+import { cachedModel, modelRevision, modelHash, modelWeights } from '../partner-server/memory/encoder.mjs'
 
 const script = fileURLToPath(import.meta.url)
 const cache = cachedModel()
@@ -56,7 +56,7 @@ async function prepare() {
     if (!await matches(partial, entry)) throw new Error('内置模型下载未完成：' + entry.name)
     await rename(partial, path)
   }
-  const temporary = join(cache, 'rainbow-model-manifest.json.tmp')
+  const temporary = join(cache, 'rainbow-model-manifest.json.' + process.pid + '.tmp')
   await writeFile(temporary, JSON.stringify(manifest, null, 2) + '\n')
   await rename(temporary, join(cache, 'rainbow-model-manifest.json'))
   console.log('内置模型已就绪（固定版本及 SHA-256 校验通过）。')
@@ -67,8 +67,7 @@ export function prepareMemoryModel() {
 }
 
 if (process.argv[1] && script === process.argv[1]) {
-  if (process.platform !== 'darwin') throw new Error('当前打包入口支持 macOS。')
-  if (process.argv[2] === '--locked') await prepare()
+  if (process.argv[2] === '--locked' || process.platform !== 'darwin') await prepare()
   else {
     await mkdir(dirname(cache), { recursive: true })
     const result = spawnSync('/usr/bin/lockf', ['-k', join(dirname(cache), '.prepare.lock'), process.execPath, script, '--locked'], { stdio: 'inherit' })

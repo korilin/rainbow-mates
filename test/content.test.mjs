@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { codexActivity, dshActivity } from '../desktop/activity.mjs'
+import { codexActivity, dshActivity } from '../partner-server/runtime/activity.mjs'
 import { readAssetPreview, resolveAsset, streamAsset } from '../desktop/content.mjs'
 import { References, referenceContext } from '../desktop/references.mjs'
 import { artifactLinks, linkDestination } from '../shared/content-links.mjs'
@@ -26,7 +26,8 @@ test('inline references follow edits outside their text and disappear when edite
   assert.deepEqual(rebaseReferences(text, '  ' + text, spans).map(({ start, end }) => [start, end]), [[2, 7]])
   assert.deepEqual(rebaseReferences(text, '$检查工具 再检查', spans), [])
   assert.deepEqual(rebaseReferences(text, text + '一下', spans), spans)
-  assert.deepEqual(referencesForSend('  ' + text, [{ ...spans[0], start: 2, end: 7 }]), { text, inlineReferences: spans })
+  const shifted = [{ ...spans[0], start: 2, end: 7 }]
+  assert.deepEqual(referencesForSend('  ' + text, shifted), { text: '  ' + text, inlineReferences: shifted })
 })
 
 test('conversation links identify file paths, inline animation and web URLs', () => {

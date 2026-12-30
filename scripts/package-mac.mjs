@@ -7,9 +7,7 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { packager } from '@electron/packager'
 import { nextPackageVersion } from './package-version.mjs'
-import { stageMemoryResources } from './package-memory.mjs'
 import { prepareSigning } from './prepare-signing.mjs'
-import { prepareMemoryModel } from './prepare-model.mjs'
 
 if (process.platform !== 'darwin') throw new Error('请在 macOS 上构建应用包。')
 
@@ -30,7 +28,6 @@ if (process.argv[2] === '--locked') {
 async function packageMac() {
   const signingFile = join(stateDirectory, 'signing.json')
   const signing = await prepareSigning()
-  prepareMemoryModel()
   const require = createRequire(import.meta.url)
 
   const { version: electronVersion } = require('electron/package.json')
@@ -50,7 +47,7 @@ async function packageMac() {
     }
   }
   const { displayVersion, macBuildVersion, state } = nextPackageVersion(version, merged)
-  for (const script of ['build', 'build:computer']) execFileSync('npm', ['run', script], { cwd: project, stdio: 'inherit' })
+  execFileSync('npm', ['run', 'build'], { cwd: project, stdio: 'inherit' })
 
   const releaseDirectory = join(project, '.release')
   await mkdir(releaseDirectory, { recursive: true })
@@ -71,16 +68,15 @@ async function packageMac() {
     }
     execFileSync('/usr/bin/iconutil', ['--convert', 'icns', '--output', icon, iconset])
     for (const folder of ['desktop', 'shared', 'dist']) {
-      await cp(join(project, folder), join(source, folder), { recursive: true })
+      await cp(join(project, folder), join(source, folder), { recursive: true,
+        filter: path => !path.startsWith(join(project, 'desktop', 'native')) && !/\/desktop\/computer(?:-macos)?\.mjs$/u.test(path) })
     }
     await writeFile(join(source, 'package.json'), JSON.stringify({ name, productName, version, main, type, rainbowVersion: displayVersion }))
-    const embeddingModel = await stageMemoryResources(project, source, temporary)
     const [output] = await packager({
       dir: source, name: productName, platform: 'darwin', arch: process.arch, electronVersion,
       appVersion: version, buildVersion: macBuildVersion, extendInfo: { RainbowMatesVersion: displayVersion },
       appBundleId: 'build.rainbowdeskmates.desktop', appCategoryType: 'public.app-category.productivity',
       icon, asar: { unpack: '**/*.{node,dylib}' }, prune: false,
-      extraResource: [embeddingModel],
       osxSign: {
         identity: signing.identity, keychain: signing.keychain, identityValidation: false,
         preAutoEntitlements: false, continueOnError: false,

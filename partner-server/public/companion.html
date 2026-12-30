@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Partner Server · 同伴小窗</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script type="module" src="/companion.js"></script>
+</head>
+<body class="companion-body">
+  <main class="companion-window">
+    <section id="login" class="panel connection">
+      <h1>打开同伴小窗</h1>
+      <form id="login-form" class="stack" autocomplete="off">
+        <label for="api-key">服务 API key</label>
+        <input id="api-key" type="password" autocomplete="off" required autofocus>
+        <button class="primary" type="submit">连接</button>
+      </form>
+    </section>
+    <section id="chat" class="chat-window" hidden aria-label="同伴私聊">
+      <header class="chat-header">
+        <select id="role-picker" aria-label="选择同伴"></select>
+        <button id="quiet" type="button" class="secondary" aria-pressed="false" title="暂缓在本小窗接收主动发言">小窗静音</button>
+        <button id="disconnect" type="button" class="secondary">断开</button>
+      </header>
+      <div class="companion-portrait">
+        <img id="portrait" alt="">
+        <button id="layout" class="secondary" type="button" aria-pressed="false">展开立绘</button>
+      </div>
+      <div id="messages" role="log" aria-label="私聊记录" aria-live="polite" tabindex="0"></div>
+      <div id="chat-actions">
+        <button id="retry" class="secondary" type="button" hidden>重试发送</button>
+        <button id="reload" class="secondary" type="button">刷新记录</button>
+      </div>
+      <form id="composer" class="chat-composer">
+        <label class="visually-hidden" for="text">私聊消息</label>
+        <textarea id="text" rows="2" placeholder="和同伴说点什么…" required></textarea>
+        <button id="send" class="primary" type="submit">发送</button>
+      </form>
+    </section>
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
