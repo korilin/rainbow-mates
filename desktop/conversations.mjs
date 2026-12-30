@@ -322,7 +322,7 @@ export class Conversations {
   dispatch(action, input = {}) {
     if (this.store.value.settings.accountId) {
       if (this.directory.handles(action)) return this.directory.edit(action,input)
-      if (['inferencePolicy','pairCode','revokeDevice','service','syncDirectory'].includes(action)) return this.directory.command(action,input)
+      if (['inferencePolicy','revokeDevice','service','syncDirectory'].includes(action)) return this.directory.command(action,input)
     }
     return this.dispatchLocal(action,input)
   }

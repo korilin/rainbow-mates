@@ -181,7 +181,6 @@ export class CloudDirectory {
       await this.app.refreshPartner()
       return state
     }
-    if (action === 'pairCode') return partner.json('/v3/pair-code',{method:'POST',body:{kind:input.kind}})
     if (action === 'revokeDevice') {
       await partner.json('/v3/devices/'+encodeURIComponent(input.id),{method:'DELETE'})
       return this.pull()

@@ -6,7 +6,7 @@ import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import metadata from '../package.json' with { type: 'json' }
-import { Store } from './store.mjs'
+import { Store, seed } from './store.mjs'
 import { Conversations } from './conversations.mjs'
 import { PartnerClient, partnerSettings } from './partner-client.mjs'
 import { displayVersion } from './app-version.mjs'
@@ -127,17 +127,6 @@ else {
     try {
       store = new Store(join(data, 'rainbow.sqlite'))
       partner = new PartnerClient(() => store.value.settings)
-      const importPath = process.env.RAINBOW_PAIR_FILE
-      delete process.env.RAINBOW_PAIR_FILE
-      if (importPath) {
-        const file = await lstat(importPath)
-        if (!file.isFile() || file.uid !== process.getuid() || file.mode & 0o077 || file.size > 4096)
-          throw new Error('配对文件必须由当前用户持有，权限为 0600。')
-        const input = JSON.parse(await readFile(importPath,'utf8'))
-        const paired = await partner.pair(input.partnerUrl || 'https://partner.korilin.com',input.code,input.name)
-        store.mutate(state => Object.assign(state.settings,paired))
-        await rm(importPath)
-      }
       conversations = new Conversations({
         store, defaultDirectory: work, references, partner,
         publish: value => {
@@ -184,14 +173,23 @@ else {
       return result.canceled || !result.filePaths[0] ? null : previewUserAvatar(result.filePaths[0])
     }))
     ipcMain.handle('rainbow:profile-save', guard(profile => saveUserProfile(conversations, profileDirectory, profile)))
-    ipcMain.handle('rainbow:settings-save', guard(async ({ profile, partnerUrl, pairingCode }) => {
+    ipcMain.handle('rainbow:settings-save', guard(async ({ profile, partnerUrl, login, logout }) => {
       const previous = store.value.settings
-      const settings = pairingCode ? await partner.pair(partnerUrl, pairingCode)
-        : !partnerUrl ? {partnerUrl:'',partnerApiKey:'',accountId:null,deviceId:null}
-        : previous.partnerUrl === partnerUrl ? previous
-        : (() => { throw new Error('请提供新设备配对码。') })()
+      if (logout && store.value.outbox?.some(item=>!item.accepted)) throw Error('还有消息没有同步，请先完成同步再退出。')
+      if (logout && previous.deviceId) {
+        try {await partner.json('/v3/devices/'+encodeURIComponent(previous.deviceId),{method:'DELETE'})}
+        catch(error){if(error.status!==401)throw error}
+      }
+      const settings = login ? await partner.login(partnerUrl,url=>shell.openExternal(url))
+        : logout ? {partnerUrl:'',partnerApiKey:'',accountId:null,deviceId:null}
+        : previous
       const changed = settings.partnerUrl !== store.value.settings.partnerUrl || settings.partnerApiKey !== store.value.settings.partnerApiKey
-      saveUserProfile(conversations, profileDirectory, profile, changed ? settings : undefined)
+      if(logout){
+        conversations.stopAll()
+        const clean=seed()
+        clean.settings={profile:previous.profile,theme:previous.theme}
+        store.save(clean)
+      } else saveUserProfile(conversations, profileDirectory, profile, changed ? settings : undefined)
       if (changed) {
         conversations.stopAll()
         await conversations.refreshPartner(store.value.settings)

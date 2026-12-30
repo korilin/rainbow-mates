@@ -1,3 +1,4 @@
+import { githubLogin } from '../shared/github-login.mjs'
 import { hostname } from 'node:os'
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
@@ -8,7 +9,7 @@ export function partnerSettings(values, previous = {}) {
     (values.partnerApiKey !== undefined &&
       (typeof values.partnerApiKey !== 'string' || values.partnerApiKey.length > 512))
   ) {
-    throw new Error('角色服务地址或 API key 无效。')
+    throw new Error('角色服务地址或登录凭证无效。')
   }
   const address = values.partnerUrl.trim()
   if (!address) return { partnerUrl: '', partnerApiKey: '' }
@@ -31,7 +32,7 @@ export function partnerSettings(values, previous = {}) {
   const partnerUrl = url.origin
   const partnerApiKey =
     values.partnerApiKey?.trim() || (partnerUrl === previous.partnerUrl ? previous.partnerApiKey : '')
-  if (!partnerApiKey || /[^\x21-\x7e]/u.test(partnerApiKey)) throw new Error('请输入角色服务的 API key。')
+  if (!partnerApiKey || /[^\x21-\x7e]/u.test(partnerApiKey)) throw new Error('请先使用 GitHub 登录。')
   return { partnerUrl, partnerApiKey }
 }
 
@@ -41,7 +42,7 @@ export class PartnerClient {
   }
 
   async request(path, { settings = this.settings(), signal, method = 'GET', body, timeout = 12_000 } = {}) {
-    if (!settings.partnerUrl || (!settings.partnerApiKey && path !== '/v3/pair')) throw new Error('请先在设置中连接角色服务。')
+    if (!settings.partnerUrl || !settings.partnerApiKey) throw new Error('请先在设置中连接角色服务。')
     const binary = Buffer.isBuffer(body)
     const deadline = timeout && AbortSignal.timeout(timeout)
     const requestSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline || undefined
@@ -63,7 +64,7 @@ export class PartnerClient {
     }
     if (!response.ok) {
       const payload = await response.json().catch(() => null)
-      if (response.status === 401) throw Object.assign(new Error('角色服务拒绝访问，请检查配对码或重新配对。'),{status:401})
+      if (response.status === 401) throw Object.assign(new Error('角色服务拒绝访问，请重新使用 GitHub 登录。'),{status:401})
       const detail=payload?.error?.message || payload?.error || payload?.message
       const error = new Error(typeof detail==='string' ? detail : '角色服务请求失败（' + response.status + '）。')
       error.status = response.status
@@ -78,14 +79,11 @@ export class PartnerClient {
     return result.status === 204 ? null : result.json()
   }
 
-  async pair(partnerUrl,code,name = hostname()) {
-    const {partnerUrl:url} = partnerSettings({partnerUrl,partnerApiKey:'pair'})
-    if (!url || !code?.trim()) throw new Error('请填写地址及配对码。')
-    const result = await this.json('/v3/pair', {
-      settings:{partnerUrl:url},method:'POST',body:{name:name.slice(0,60),code:code.trim(),kind:'client'}
-    })
-    if (!result?.deviceId || !result.accountId || !result.token) throw new Error('服务未返回设备凭证。')
-    return {...partnerSettings({partnerUrl:url,partnerApiKey:result.token}),deviceId:result.deviceId,accountId:result.accountId}
+  async login(partnerUrl,open,name=hostname()) {
+    const base=new URL(partnerUrl.trim())
+    if(base.pathname!=='/' || base.username || base.password || base.search || base.hash) throw Error('请输入服务根地址。')
+    const result=await githubLogin(base.origin,'client',name,open)
+    return {...partnerSettings({partnerUrl:base.origin,partnerApiKey:result.token}),deviceId:result.deviceId,accountId:result.accountId}
   }
 
   async state(settings) {

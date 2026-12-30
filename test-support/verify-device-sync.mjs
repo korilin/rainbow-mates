@@ -1,8 +1,7 @@
-// Run once per Mac with different one-time client codes on stdin. The public
+// Run once per Mac and sign in with GitHub. The public
 // run ID is shared. No long-lived credentials, user chats or logs are printed.
 import { hostname } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
 import { Conversations } from '../desktop/conversations.mjs'
 import { PartnerClient } from '../desktop/partner-client.mjs'
@@ -23,10 +22,6 @@ const partner=new PartnerClient(()=>store.value.settings)
 const app=new Conversations({store,partner})
 let deviceId, roomId
 const room=()=>store.value.threads.find(t=>t.id===roomId)
-const input=createInterface({input:process.stdin,terminal:false})
-const code=await new Promise(resolve=>{input.once('line',resolve);input.once('close',()=>resolve(''))})
-input.close()
-assert.ok(code.trim(),'需要从标准输入提供一次性客户端配对码')
 const wait=async (step,condition,refresh=false) => {
   const end=Date.now()+300000
   do {
@@ -61,11 +56,11 @@ async function cleanup(callback) {
   }
 }
 try {
-  const settings=await partner.pair(url,code,'sync-'+side+'-'+run)
+  const settings=await partner.login(url,undefined,'sync-'+side+'-'+run)
   deviceId=settings.deviceId
   store.mutate(s=>Object.assign(s.settings,settings))
   await app.refreshPartner()
-  log('paired',{deviceId})
+  log('logged_in',{deviceId})
   assert.ok(app.partnerState?.inference?.paused || app.partnerState?.inference?.limits?.day===0,'请先在禁用推理的云端环境运行验收')
   if(target) await verifyService()
   if (side==='A') {

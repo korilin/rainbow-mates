@@ -1,10 +1,9 @@
-import { request } from './partner-api.js'
+import { request, loggedIn, logout } from './partner-api.js'
 import { companionPanel } from './companion-profile.js'
 
 const element = id => document.getElementById(id)
 const connection = element('connection')
 const connectionForm = element('connection-form')
-const keyInput = element('api-key')
 const workspace = element('workspace')
 const disconnect = element('disconnect')
 const roleList = element('role-list')
@@ -213,26 +212,26 @@ function resetConnection() {
   element('model-status').textContent = ''
   runtimeForm.reset()
   renderRuntime()
-  keyInput.value = ''
   views.hidden=true
   view("edit")
   workspace.hidden = true
   connection.hidden = false
   disconnect.hidden = true
   notice('')
-  keyInput.focus()
+  connectionForm.querySelector('button').focus()
 }
 
-connectionForm.addEventListener('submit', async event => {
+connectionForm.addEventListener('submit',event=>{
   event.preventDefault()
-  const key = keyInput.value.trim()
-  if (!key) return
-  const button = event.submitter
-  button.disabled = true
+  location.assign('/auth/github')
+})
+async function restoreSession() {
+  if(!await loggedIn())return
+  const button=connectionForm.querySelector('button')
+  button.disabled=true
   session?.abort.abort()
-  const active = { key, abort: new AbortController() }
+  const active = { abort: new AbortController() }
   session = active
-  keyInput.value = ''
   notice('')
   try {
     await loadWorkspace(active)
@@ -247,10 +246,11 @@ connectionForm.addEventListener('submit', async event => {
     if (session === active) {
       session = null
       active.abort.abort()
-      keyInput.focus()
+      connectionForm.querySelector('button').focus()
     }
   } finally { button.disabled = false }
-})
+}
+void restoreSession().catch(error=>notice(error.message,'error'))
 
 function formBusy(busy) {
   addRole.disabled = busy
@@ -286,7 +286,7 @@ async function mutate(method, path, body, message, roleId) {
   }
 }
 
-disconnect.addEventListener('click', () => { formBusy(false); resetConnection() })
+disconnect.addEventListener('click', async () => { await logout(); formBusy(false); resetConnection() })
 addRole.addEventListener('click', () => { notice(''); view("edit"); editRole(null); roleFields.name.focus() })
 roleFields.type.addEventListener('change', () => { element("hero-art").src=portrait({type:roleFields.type.value}); void loadModels() })
 roleFields.model.addEventListener('change', () => renderEfforts())

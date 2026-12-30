@@ -344,7 +344,6 @@ function DeviceDialog({partner,close}) {
 function SettingsDialog({ settings, partner, close }) {
   const savedUrl = partner?.url || ''
   const [partnerUrl, setPartnerUrl] = useState(savedUrl || 'https://partner.korilin.com')
-  const [pairingCode, setPairingCode] = useState('')
   const [name, setName] = useState(settings.profile?.name || '')
   const [avatar, setAvatar] = useState(undefined)
   const [busy, setBusy] = useState(false)
@@ -353,13 +352,14 @@ function SettingsDialog({ settings, partner, close }) {
   const [error, setError] = useState('')
   const theme = appTheme(settings.theme)
   const sameServer = partnerUrl.trim() === savedUrl
-  async function save(event) {
+  async function save(event,action='save') {
     event.preventDefault()
     if (busy || picking || refreshing) return
     setBusy(true)
     setError('')
     try {
-      await api.saveSettings({ profile: { name, avatar }, partnerUrl: !savedUrl && !pairingCode.trim() ? '' : partnerUrl.trim(), pairingCode: pairingCode.trim() })
+      if(action==='save' && savedUrl && !sameServer)throw Error('请先使用 GitHub 登录新服务。')
+      await api.saveSettings({ profile:{name,avatar},partnerUrl:partnerUrl.trim(),login:action==='login',logout:action==='logout' })
       close()
     } catch (failure) { setError(errorText(failure)) } finally { setBusy(false) }
   }
@@ -397,12 +397,14 @@ function SettingsDialog({ settings, partner, close }) {
         </p>
         <label>服务地址<input type="url" value={partnerUrl} onChange={event => setPartnerUrl(event.target.value)}
           placeholder="http://127.0.0.1:47821" autoComplete="off" spellCheck={false} /></label>
-        <label>一次性配对码<input type="password" value={pairingCode} onChange={event => setPairingCode(event.target.value)}
-          placeholder={partner?.configured && sameServer ? '已配对，无需再次输入' : '从已配对设备的设置中生成'} autoComplete="off" /></label>
+        {busy && <p role="status" className="dialog-note">正在处理，请在浏览器中完成 GitHub 授权。</p>}
         <div className="partner-actions">
-          <button type="button" className="secondary-button" disabled={!partner?.configured || !sameServer || Boolean(pairingCode)}
+          {(!partner?.connected || !sameServer) && <button type="button" className="primary-button" disabled={!partnerUrl.trim()}
+            onClick={e=>save(e,'login')}>使用 GitHub 登录</button>}
+          {partner?.configured && sameServer && <button type="button" className="secondary-button" onClick={e=>save(e,'logout')}>退出登录</button>}
+          <button type="button" className="secondary-button" disabled={!partner?.configured || !sameServer}
             onClick={refresh}><RefreshCw size={14} />重新连接</button>
-          {!partner?.deviceId && <button type="button" className="secondary-button" disabled={!savedUrl}
+          {partner?.configured && <button type="button" className="secondary-button" disabled={!savedUrl}
             onClick={() => api.run('partnerAdmin').catch(failure => setError(errorText(failure)))}>
             <ExternalLink size={14} />管理角色
           </button>}
@@ -991,7 +993,7 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
       {task && <div className="composer-task"><span>追问「{task.title}」</span><IconButton icon={X} label="退出任务追问" onClick={clearTask} /></div>}
       {quote && <div className="composer-quote"><QuoteContent message={quote} roles={roles} user={user} />
         <IconButton icon={X} label="取消引用" onClick={() => clearQuote(quote.id)} /></div>}
-      {references.some(item => item.kind === 'file') && <p role="status" className="upload-notice">发送时将把所选文件上传到服务器并同步到已配对设备。每个文件限 16 MiB，请勿附加密钥或凭据。</p>}
+      {references.some(item => item.kind === 'file') && <p role="status" className="upload-notice">发送时将把所选文件上传到服务器并同步到已登录设备。每个文件限 16 MiB，请勿附加密钥或凭据。</p>}
       {references.some(item => item.kind === 'directory') && <p role="alert" className="upload-notice">无法发送目录，请移除目录并逐个选择文件。</p>}
       {references.length > 0 && <ul className="composer-attachments"  aria-label="待发送引用">
         {references.map(item => <ComposerReferenceCard key={item.id} threadId={thread.id} item={item} remove={id => {

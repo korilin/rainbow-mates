@@ -65,7 +65,7 @@ test('Codex and DSH process adapters traverse an enrolled worker socket and MCP 
     const base='http://127.0.0.1:'+http.address().port
     const binary=join(dataDirectory,'cli.mjs')
     await writeFile(binary,fixture,{mode:0o700})
-    const pair=fleet.pair({code:fleet.code('agent').code,name:'device',kind:'agent'})
+    const pair=fleet.issue({name:'device',kind:'agent'})
     const config={...pair,base,runtimes:{codex:binary,deepseek:binary},dataDirectory,workspaces:[]}
     const catalogs=await workerCatalog(config)
     assert.equal(catalogs.codex.models[0].id,'example')

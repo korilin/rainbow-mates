@@ -4,13 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 host=${1:-korilin-server}
 release=/opt/rainbow/releases/$(date -u +%Y%m%dT%H%M%SZ)
-COPYFILE_DISABLE=1 tar --no-xattrs -czf - deploy shared partner-server/{*.mjs,runtime,companion,memory,node_modules/ws,package.json} |
+COPYFILE_DISABLE=1 tar --no-xattrs -czf - deploy shared public/art partner-server/{*.mjs,public,runtime,companion,memory,node_modules/ws,package.json} |
 ssh -o BatchMode=yes "$host" "set -e; mkdir -p '$release'; tar --no-same-owner -xzf - -C '$release'; chmod -R u=rwX,go=rX '$release'"
 ssh -o BatchMode=yes "$host" "cd '$release' && bash -se" <<'REMOTE'
 set -euo pipefail
 prev=$(readlink /opt/rainbow/current || :)
 install -m 0644 deploy/rainbow.service /etc/systemd/system/rainbow.service
-install -m 0755 deploy/pair-code /usr/local/sbin/rainbow-pair
+rm -f /usr/local/sbin/rainbow-pair
 cp /etc/nginx/conf.d/rainbow.conf /etc/rainbow/previous.conf
 install -m 0644 deploy/rainbow.conf /etc/nginx/conf.d/rainbow.conf
 if ! nginx -t; then cp /etc/rainbow/previous.conf /etc/nginx/conf.d/rainbow.conf; exit 1; fi

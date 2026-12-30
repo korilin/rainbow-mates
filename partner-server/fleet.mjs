@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { WebSocketServer } from 'ws'
 import { problem, token } from './companion/protocol.mjs'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -18,7 +17,6 @@ function send(ws, data) {
 export class Fleet {
   peers = new Map()
   jobs = new Map()
-  sockets = new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:8*1024*1024})
   init(service,channels) {
     this.db = service.companion
     this.channels = channels
@@ -26,7 +24,6 @@ export class Fleet {
     this.db.db.exec(`
       CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, name TEXT NOT NULL,kind TEXT NOT NULL,
         digest TEXT UNIQUE NOT NULL,resources TEXT DEFAULT '[]',seen INTEGER NOT NULL,revoked INTEGER);
-      CREATE TABLE IF NOT EXISTS pairing(digest TEXT PRIMARY KEY,kind TEXT NOT NULL,expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS execution(id TEXT PRIMARY KEY,device TEXT NOT NULL,request TEXT NOT NULL,
         state TEXT NOT NULL,result TEXT,created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS execution_event(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,state TEXT NOT NULL,at INTEGER NOT NULL);
@@ -41,30 +38,19 @@ export class Fleet {
         if(now-peer.seen>60000) peer.ws.terminate()
         else if(peer.ws.readyState===1) peer.ws.ping()
       }
-      this.db.run('DELETE FROM pairing WHERE expires<=?',now)
     },20000).unref()
-    this.sockets.on('connection',ws=>this.connect(ws))
   }
   close() {
     clearInterval(this.timer)
-    for(const ws of this.sockets.clients) ws.terminate()
+    for(const {ws} of this.peers.values()) ws.terminate()
     for(const job of this.jobs.values()) job.fail(lost())
-    this.sockets.close()
   }
-  code(kind) {
-    requireThat(['client','agent'].includes(kind),'请选择配对类型。')
-    const code=randomBytes(10).toString('hex'),expiresAt=Date.now()+600000
-    this.db.run('INSERT INTO pairing VALUES (?,?,?)',hash(code),kind,expiresAt)
-    return {code,expiresAt}
-  }
-  pair({code,name,kind}) {
-    const id=randomUUID(),key=secret(),now=Date.now()
+  issue({name,kind}) {
+    requireThat(['client','agent'].includes(kind),'设备类型无效。')
+    const id=randomUUID(),key=secret()
     token(name,'设备名称',80)
-    return this.db.transaction(()=>{
-      requireThat(this.db.run('DELETE FROM pairing WHERE digest=? AND kind=? AND expires>?',hash(token(code,'配对码',128).trim()),token(kind,'类型',12),now).changes,'配对码错误、过期或已使用。',403)
-      this.db.run('INSERT INTO device(id,name,kind,digest,seen) VALUES(?,?,?,?,?)',id,name.trim(),kind,hash(key),now)
-      return {accountId:this.accountId,deviceId:id,token:key}
-    })
+    this.db.run('INSERT INTO device(id,name,kind,digest,seen) VALUES(?,?,?,?,?)',id,name.trim(),kind,hash(key),Date.now())
+    return {accountId:this.accountId,deviceId:id,token:key}
   }
   auth(key,kind) {
     const row=typeof key==='string' && this.db.one('SELECT id,kind,seen FROM device WHERE digest=? AND revoked IS NULL',hash(key))
@@ -93,7 +79,7 @@ export class Fleet {
   }
   available(capability,id) { return !!this.select(capability,id) }
   catalog(type,id) {return this.peers.get(this.select(type,id))?.catalogs?.[type] ?? null}
-  connect(ws) {
+  connect(ws,hello) {
     let peer
     const timer=setTimeout(()=>ws.terminate(),7000)
     ws.on('error',()=>ws.terminate())
@@ -104,7 +90,7 @@ export class Fleet {
       if(this.peers.get(peer.id)===peer) this.peers.delete(peer.id)
       for(const job of this.jobs.values()) if(job.peer===peer) job.fail(lost())
     })
-    ws.on('message',(raw,binary)=>{
+    const receive=(raw,binary)=>{
       try {
         if(binary) throw Error()
         const m=JSON.parse(raw)
@@ -158,7 +144,9 @@ export class Fleet {
         if (peer) ws.close(1011,'agent frame processing failed')
         else ws.close(1008,'invalid agent registration')
       }
-    })
+    }
+    ws.on('message',receive)
+    receive(JSON.stringify(hello),false)
   }
   async request(op,payload,{capability,deviceId,signal,onEvent,onCall,id=randomUUID()}={}) {
     signal?.throwIfAborted()

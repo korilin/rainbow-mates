@@ -8,7 +8,7 @@ import {requireThat as check} from './fleet.mjs'
 const limit=16*1024*1024
 const fileId=/^[a-f0-9]{64}$/
 
-// One personal account per deployment. Only paired clients, never agents or
+// Each account has a separate attachment directory. Only its clients, never agents or
 // native subprocesses, can fetch account attachments.
 export class Files {
   uploading=0

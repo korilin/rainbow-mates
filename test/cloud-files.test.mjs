@@ -13,7 +13,7 @@ test('paired attachments validate content, reject revoked agents and survive enc
   await new Promise(resolve=>http.listen(0,'127.0.0.1',resolve))
   t.after(async()=>{await new Promise(resolve=>http.close(resolve));rmSync(root,{recursive:true})})
   const base='http://127.0.0.1:'+http.address().port
-  const pair=kind=>fleet.pair({kind,code:fleet.code(kind).code,name:kind})
+  const pair=kind=>fleet.issue({kind,name:kind})
   const a=pair('client'),b=pair('client'),agent=pair('agent')
   const bytes=randomBytes(192601)
   const id=createHash('sha256').update(bytes).digest('hex')

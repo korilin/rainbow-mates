@@ -21,11 +21,13 @@
 
 ## 2. 用户、会话和设备分开
 
-现状见 desktop/store.mjs 的 seed/save 和 desktop/conversations.mjs 的 config。新安装生成 localProfileId，渠道依据 clientId 与 spaceId 唯一。即便两端都叫“综合讨论”，也可能创建不同渠道。当前本地 JSON 同时承担聊天记录、未读和待发箱，整份同步会相互覆盖。
+云端以 GitHub 数字 ID 识别账号，更改登录名不影响已有数据。首次配置时以 GITHUB_OWNER_ID 绑定原有数据目录，绑定值保存在 social.sqlite，配置不一致时拒绝启动。其他用户在 accounts/<GitHub 数字 ID>/ 下各自拥有 partner.json、social.sqlite、experience.sqlite 和 attachments/。每个账号独立运行会话目录、角色、设备调度和用量统计。新用户需要连接自己的推理节点。现有 SSH 备份只导出部署所有者的数据，不包含其他账号。
+
+HTTP 与 WebSocket 都根据服务端签发的凭据选择账号，客户端传入的账号字段不能决定访问范围。设备和渠道凭据先校验路由签名，再由所属账号校验授权。管理页请求须带有与 Cookie 对应的会话证明，避免旧标签页在切换登录后操作另一个账号。网页小窗的渠道权限随网页登录失效。无请求、连接或任务的账号空闲五分钟后释放内存，下次访问重新加载。内存紧张时可提前释放，接近系统上限时暂缓加载新空间。
 
 - 服务端为本人创建 accountId。Rainbow Mates 的 clientId 由服务端根据产品和账号生成。spaceId 是会话 UUID，deviceId 只用于凭证、执行节点和本地游标。桌宠可进入授权的同一会话，也可以有独立空间。角色记忆仍归 roleId。
 - 服务端保存会话名称、成员、提示模板版本、分组和默认工作区。客户端提交模板，服务端按权限校验后生成 channel_version，设备重连只订阅。修改用 expectedRevision，过期返回 409 和当前版本。删除保留墓碑，旧设备不能重建已删除会话。移除成员停止其未来投递，不删除角色自己的历史经历。
-- 账号、设备和角色分开鉴权。管理入口只允许本机或受控管理通道。新设备生成独立密钥，在已登录设备通过短时一次性配对码核对设备及权限。桌面端把令牌写入 rainbow.sqlite 的 device_login 表，Agent 写入 credential.json，两者均为 0600 明文文件，同用户进程可读，可单台撤销并断开连接。普通客户端拿不到 PARTNER_API_KEY、其他设备的凭证或 CLI 登录信息。
+- 账号、设备和角色分开鉴权。由 GitHub 验证用户身份，服务端按账号数字 ID 授权，每台设备单独签发令牌。桌面端把令牌写入 rainbow.sqlite 的 device_login 表，Agent 写入 credential.json，两者均为 0600 明文文件，同用户进程可读，可单台撤销并断开连接。普通客户端拿不到 PARTNER_API_KEY、其他设备的凭证或 CLI 登录信息。
 - 保留原始发送时间、发送时区、服务端接收时间和会话版本。断线重发沿用 shared/channel-delivery.mjs 的记录语义，服务端核对作者、版本、引用和当前权限。上周说的“周五”不能因下周重连改成另一天。历史补录不能触发新设备操作。
 
 ### 存储与接口
@@ -75,14 +77,18 @@ B 安装独立于 Electron 的用户级 Agent，macOS 使用 LaunchAgent，Linux
 
 ## 5. 部署与验收
 
-使用现有 Nginx 443，使用 partner.korilin.com，转发到回环监听的 Node 服务。只开放配对、同步及受限 Agent 接口，禁止公开管理、备份、任意渠道注册和密钥接口。专用非 root 用户，数据目录权限 0700，不挂载 Docker socket。WSS 转发配置 Upgrade/Connection，代理超时高于心跳。服务端不安装 ONNX 权重或 CLI，拆分设备端依赖。单进程 SQLite WAL，数据库只放本地磁盘，限制长事务并监测 WAL 大小。
+使用现有 Nginx 443，使用 partner.korilin.com，转发到回环监听的 Node 服务。网页管理操作要求登录，备份接口只允许从服务器本机调用。专用非 root 用户，数据目录权限 0700，不挂载 Docker socket。WSS 转发配置 Upgrade/Connection，代理超时高于心跳。服务端不安装 ONNX 权重或 CLI，拆分设备端依赖。单进程 SQLite WAL，数据库只放本地磁盘，限制长事务并监测 WAL 大小。
 
 ### 运行和恢复
 
-在已准备好 Node、rainbow 系统用户、TLS 与 /etc/rainbow/partner.env 的主机上，用 bash deploy/publish.sh 发布。首次配对由管理员在服务器执行 rainbow-pair client，桌面端在设置里填入服务地址和一次性配对码。以后通过「我的设备」生成独立配对码。重新配对后应撤销旧设备。不要把管理密钥给桌面端。
+在已准备好 Node、rainbow 系统用户、TLS 与 /etc/rainbow/partner.env 的主机上，用 `bash deploy/publish.sh` 发布。GitHub 的 Developer settings → OAuth Apps 中将主页设为 https://partner.korilin.com/ ，回调设为 https://partner.korilin.com/auth/github/callback 。无需启用 Device Flow。执行 `node deploy/configure-oauth.mjs` 打开单次本机配置页。工具使用 gh 当前登录的 korilin 数字 ID 绑定原有数据目录，配置通过 SSH 写入 /etc/rainbow/github.env，权限 0600。不要把应用密钥存进仓库。
 
-两台 Mac 各自保留 ~/Library/Application Support/Rainbow Mates/rainbow.sqlite 与 Rainbow Mates Agent/credential.json。禁止把数据库、WAL 或凭证文件放入同步盘。旧钥匙串条目不会被读取、迁移或删除。备份端首次执行 node deploy/backup-mac.mjs init，在 ~/.config/rainbow-mates/backup.key 生成独立随机密钥。密钥需另行妥善保管，丢失后无法恢复对应快照。再次备份运行 node deploy/backup-mac.mjs，经 SSH 导出流式加密快照到 ~/Library/Application Support/Rainbow Mates Backups，并在临时目录恢复校验。用 node deploy/backup-mac.mjs restore 文件路径 恢复到新目录，核对内容后再切换服务目录。恢复后重新配对设备。
+- 管理网页与同伴小窗共用 Secure、HttpOnly、SameSite=Lax Cookie。浏览器会话保存在服务端内存中，七天过期，服务重启或退出登录会失效。
+- 桌面端和执行端启动本机回环监听并在浏览器发起 GitHub 授权。服务端以 state、浏览器 Cookie、PKCE 验证十分钟内的回调，调用 GitHub /user 核对数字 ID。GitHub 访问令牌只用于本次身份检查。设备从本机回调取得一分钟有效的单次票据，凭本地随机校验值兑换独立设备凭证。在「我的设备」可撤销其他设备。登录操作需在发起登录的设备上使用浏览器。
+- 旧配对入口已删除。已签发的设备登录保持有效，直至退出或被撤销。PARTNER_API_KEY 仅用于服务器内部鉴权与 SSH 备份，不在任何用户页面填写。
+
+两台 Mac 各自保留 ~/Library/Application Support/Rainbow Mates/rainbow.sqlite 与 Rainbow Mates Agent/credential.json。禁止把数据库、WAL 或凭证文件放入同步盘。旧钥匙串条目不会被读取、迁移或删除。备份端首次执行 node deploy/backup-mac.mjs init，在 ~/.config/rainbow-mates/backup.key 生成独立随机密钥。密钥需另行妥善保管，丢失后无法恢复对应快照。再次备份运行 node deploy/backup-mac.mjs，经 SSH 导出流式加密快照到 ~/Library/Application Support/Rainbow Mates Backups，并在临时目录恢复校验。用 node deploy/backup-mac.mjs restore 文件路径 恢复到新目录，核对内容后再切换服务目录。恢复后重新登录设备。
 
 ### 验收
 
-暂停角色推理后，两端各用不同的一次性 client 码通过标准输入运行 node test-support/verify-device-sync.mjs A或B 同一批次号 服务地址 对端设备名 device-status。脚本在真实云端执行服务状态查询和启动、重复发送、已读、引用回复及删除同步，最后撤销测试客户端。模型调用通过本地协议测试覆盖。24 小时稳定性和延迟分位数尚未实测。
+暂停角色推理后，两端分别在浏览器完成 GitHub 授权，命令为 node test-support/verify-device-sync.mjs A或B 同一批次号 服务地址 对端设备名 device-status。脚本在真实云端执行服务状态查询和启动、重复发送、已读、引用回复及删除同步，最后撤销测试客户端。模型调用通过本地协议测试覆盖。24 小时稳定性和延迟分位数尚未实测。

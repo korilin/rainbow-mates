@@ -4,7 +4,9 @@ Rainbow Mates 是桌面会话客户端，负责私聊、群聊、分组、消息
 
 ## 多端使用
 
-当前部署地址为 https://partner.korilin.com 。打开「我的设备」查看在线设备，在目标设备的「设备状态页」点击「启动并检查」。新增聊天端选「配对客户端」，新增执行端选「添加执行设备」。详见[多端部署与恢复](docs/multi-device-design.md)和[设备授权](device-agent/README.md)。
+云端开放 GitHub 登录。首次登录自动创建个人空间，同一账号的设备共享会话。不同账号的角色、记忆、附件、推理用量及设备权限彼此独立。新用户需自行连接执行设备并配置模型。
+
+当前部署地址为 https://partner.korilin.com 。打开「我的设备」查看在线设备，在目标设备的「设备状态页」点击「启动并检查」。桌面设置、角色管理网页和同伴小窗均使用 GitHub 登录。添加执行设备时运行 `node device-agent/cli.mjs login https://partner.korilin.com 设备名`，在浏览器完成 GitHub 授权。详见[多端部署与恢复](docs/multi-device-design.md)和[设备授权](device-agent/README.md)。
 
 桌面和执行端的登录令牌只保存在各自的 0600 明文文件中，同一用户下的进程可以读取。备份密钥单独保管。运行时不使用 macOS 钥匙串。下方 macOS 签名说明只适用于构建。
 
@@ -20,8 +22,8 @@ PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" RAINBOW_CLOUD=1 npm run start:partner
 
 将 `RAINBOW_PARTNER_KEY` 设为你生成的随机密钥。`setup:partner-model` 下载并核对固定版本的记忆模型，首次完整下载约 592 MB。也可以用 `PARTNER_MODEL_DIRECTORY` 指向已准备好的模型目录。缺少向量模型时仍可管理角色和执行会话。消息与角色状态存入 social.sqlite，正式记忆存入 experience.sqlite。结构字段和全文检索可独立使用，编码器恢复后补建向量。
 
-1. 打开 [角色管理网页](http://127.0.0.1:47821/)，输入同一个 API key。为角色选择已安装运行时提供的模型及推理强度。
-2. 在另一个终端执行 `npm ci` 和 `npm start`，或打开由当前源码打包的 Rainbow Mates。进入「设置 → Partner Server」，保存服务地址和一次性客户端配对码。首次配对用管理密钥向本地 /v3/pair-code POST 请求 {"kind":"client"}，详见 deploy/pair-code。云端模式需要单独注册执行设备。
+1. 启动前配置 GitHub OAuth App 的 `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_OWNER_ID`（账号数字 ID）与 `RAINBOW_ORIGIN`（HTTPS 根地址，不带末尾斜线）。回调地址为 `RAINBOW_ORIGIN/auth/github/callback`。管理密钥只用于本地运维。部署细节见[登录与设备授权](docs/multi-device-design.md#运行和恢复)。
+2. 在另一个终端执行 `npm ci` 和 `npm start`，或打开已打包的 Rainbow Mates。进入「设置 → Partner Server」，填写服务地址并点击「使用 GitHub 登录」。在角色管理网页用同一账号登录，配置模型。云端模式需要单独注册执行设备。
 3. 打开私聊或群聊进行对话。修改服务端角色后，可在桌面「角色」页立即刷新。
 
 ### 推理开销与暂停
@@ -96,7 +98,7 @@ node partner-server/backup.mjs restore ./rainbow-partner.backup .
 
 ## 服务接口
 
-角色、模型、备份与设置使用管理员 `/v1` 接口。客户端以管理员密钥向 `POST /v2/channels` 绑定渠道，随后以渠道凭据向 `POST /v2/messages` 发送原文，并通过 `/v2/connect` WebSocket 或 `GET /v2/outputs?after=…` 接收结果。即时发言在服务接收时确定时刻与成员。需要沿用客户端原发时间的消息，由受信集成用 `POST /v2/channel-deliveries` 递交发言时留存的渠道版本和作者证明，作者离群后仍可按发言时的成员名单完成投递。服务端持有模型凭据、执行会话和角色记忆。协议示例、记忆表结构与功能 A/B 的查找过程见[技术方案](./docs/partner-companion-design.md)、[记忆文档](./docs/rainbow-mates-memory.md)和[交互说明页](./docs/partner-companion-report.html)。
+角色、模型、备份与设置使用管理员 `/v1` 接口。桌面端使用 GitHub 登录后签发的设备令牌向 `POST /v2/channels` 绑定渠道，随后以渠道凭据向 `POST /v2/messages` 发送原文，并通过 `/v2/connect` WebSocket 或 `GET /v2/outputs?after=…` 接收结果。即时发言在服务接收时确定时刻与成员。需要沿用客户端原发时间的消息，由受信集成用 `POST /v2/channel-deliveries` 递交发言时留存的渠道版本和作者证明，作者离群后仍可按发言时的成员名单完成投递。模型凭据保留在执行设备。云端保存任务与角色记忆。协议示例、记忆表结构与功能 A/B 的查找过程见[技术方案](./docs/partner-companion-design.md)、[记忆文档](./docs/rainbow-mates-memory.md)和[交互说明页](./docs/partner-companion-report.html)。
 
 ```sh
 npm test

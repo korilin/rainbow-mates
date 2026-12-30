@@ -204,12 +204,6 @@ export function companionPanel({ getSession, getRole, notice }) {
     if (popup) popups.set(popup, { roleId: role.id })
     else notice('浏览器阻止了同伴小窗，请允许此站点打开弹窗。', 'error')
   })
-  window.addEventListener('message', event => {
-    if (event.origin !== location.origin || event.data?.type !== 'companion-ready' || !getSession()) return
-    const entry = popups.get(event.source)
-    if (!entry || entry.roleId !== event.data.roleId) return
-    event.source.postMessage({ type: 'companion-connect', roleId: entry.roleId, key: getSession().key }, location.origin)
-  })
   return { select, reset() {
     for (const popup of popups.keys()) if (!popup.closed) popup.postMessage({ type: 'companion-disconnect' }, location.origin)
     popups.clear()

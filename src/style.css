@@ -673,14 +673,13 @@ legend { margin-bottom: 5px; font-size: 12px; font-weight: 700; color: var(--mut
 
 .device-panel { min-width: 0; }
 .device-block { padding: 10px 0 2px; border-top: 1px solid var(--stroke); }
-.device-row, .pairing-code, .device-confirm { display:flex; flex-wrap:wrap; gap:8px; align-items:center; overflow-wrap:anywhere; }
+.device-row, .device-confirm { display:flex; flex-wrap:wrap; gap:8px; align-items:center; overflow-wrap:anywhere; }
 .device-row + .device-row { padding:9px 0 0 23px; }
-.device-row > span, .device-row > b, .pairing-code strong, .device-confirm span { margin-right:auto; }
-.device-row small, .pairing-code small { color:var(--muted); font-size:11px; }
+.device-row > span, .device-row > b, .device-confirm span { margin-right:auto; }
+.device-row small { color:var(--muted); font-size:11px; }
 .device-row .secondary-button { font-size:11px; padding:4px 8px; }
 .device-revoke { border:none; background:transparent; color:var(--danger); font-size:12px; cursor:pointer; }
-.device-confirm, .pairing-code, .device-result { border-radius:10px; background:var(--soft); padding:12px; }
-.pairing-code small { width:100%; }
+.device-confirm, .device-result { border-radius:10px; background:var(--soft); padding:12px; }
 .device-result pre { font-size:12px; overflow:auto; max-height:180px; white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0 0; }
 .file-reference { display:inline-flex; align-items:center; gap:6px; color:var(--reference-ink); background:transparent; border:0; padding:3px; min-width:0; cursor:pointer }
 .file-reference:hover { text-decoration:underline }

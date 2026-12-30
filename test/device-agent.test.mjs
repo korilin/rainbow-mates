@@ -148,7 +148,7 @@ test('Agent 仅在认证握手完成后执行归属当前设备的操作，再�
   assert.equal(states[0],'online')
 })
 
-test('真实云端配对 → 两个设备接入 → 客户端访问目标代理 → 重送同一请求和设备撤销', {timeout:8000}, async t=>{
+test('真实云端设备会话 → 两个设备接入 → 客户端访问目标代理 → 重送同一请求和设备撤销', {timeout:8000}, async t=>{
   const {createPartnerServer}=await import('../partner-server/server.mjs')
   const apiKey=randomUUID()
   const {http,fleet}=createPartnerServer({apiKey,cloud:true,serviceOptions:{dataDirectory:temp(t),inferenceLimits:{day:0}}})
@@ -163,16 +163,11 @@ test('真实云端配对 → 两个设备接入 → 客户端访问目标代理 
     if (!res.ok) throw Error(data.error)
     return data
   }
-  const register=async(name,kind,key)=>{
-    const {code}=await request('pair-code',{kind},key)
-    const device=await request('pair',{code,name,kind})
-    await assert.rejects(request('pair',{code,name,kind}))
-    return device
-  }
-  const client=await register('手机','client',apiKey)
+  await assert.rejects(request('pair-code',{kind:'client'},apiKey))
+  const client=fleet.issue({name:'手机',kind:'client'})
   const nodes=[]
   for (const name of ['A','B']) {
-    const auth=await register(name,'agent',client.token)
+    const auth=fleet.issue({name,kind:'agent'})
     const c=initialConfig(base,name,auth.deviceId,auth.accountId)
     const journal=new Journal(':memory:')
     const control=model()

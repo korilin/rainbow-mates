@@ -306,7 +306,8 @@ export class Channels {
   }
 
   authenticate(value) {
-    const [channelId, actorId, actorName, registration, deviceId] = this.verifyScope(value,'session')
+    const [channelId, actorId, actorName, registration, deviceId, webSession] = this.verifyScope(value,'session')
+    if(webSession)check(this.webSessionActive?.(webSession),'网页登录已失效。',401)
     if(deviceId) check(this.fleet?.active(deviceId),'设备授权已撤销。',401)
     check(typeof registration==='string','原连接登记不存在，请重新绑定。',401)
     return {...this.currentActor(channelId, actorId, actorName, registration),...(deviceId && {deviceId})}

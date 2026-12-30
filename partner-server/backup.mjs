@@ -149,7 +149,7 @@ export async function restoreBackup(input,passphrase,parent) {
       try {
         if(db.prepare('PRAGMA quick_check').get().quick_check!=='ok') throw Error('备份中的数据库未通过一致性检查。')
         if(name==='social.sqlite' && db.prepare("SELECT 1 FROM sqlite_master WHERE name='device'").get()) {
-          db.exec("DELETE FROM pairing; UPDATE device SET revoked=unixepoch()*1000 WHERE revoked IS NULL; UPDATE channel_task SET status='interrupted',lease=NULL,lease_until=0 WHERE status IN ('queued','running'); UPDATE channel_receipt SET state='archived' WHERE state='pending';")
+          db.exec("UPDATE device SET revoked=unixepoch()*1000 WHERE revoked IS NULL; UPDATE channel_task SET status='interrupted',lease=NULL,lease_until=0 WHERE status IN ('queued','running'); UPDATE channel_receipt SET state='archived' WHERE state='pending';")
         }
       } finally {db.close()}
     }

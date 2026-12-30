@@ -12,7 +12,7 @@ function directory(t) {
   return dir
 }
 
-test('桌面凭证仅存入私有登录表，重启保留，解除配对后清除',t=>{
+test('桌面凭证仅存入私有登录表，重启保留，退出登录后清除',t=>{
   const file=join(directory(t),'app.sqlite')
   const first=new Store(file)
   first.mutate(s=>Object.assign(s.settings,{partnerUrl:'https://example.org',partnerApiKey:'fixture-login-token'}))

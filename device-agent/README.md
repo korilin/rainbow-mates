@@ -4,22 +4,22 @@
 
 ## 首次注册
 
-在已登录的「我的设备」点击「添加执行设备」，然后在需要提供服务的设备上用普通用户运行。要求 Node.js 22.13 以上，在项目根目录执行以下命令。
+在需要提供服务的设备上用普通用户运行，浏览器会打开 GitHub 登录页。要求 Node.js 22.13 以上，在项目根目录执行以下命令。
 
 ```sh
 npm ci --prefix partner-server
-node device-agent/cli.mjs pair https://partner.korilin.com 'Mac Studio'
+node device-agent/cli.mjs login https://partner.korilin.com 'Mac Studio'
 node device-agent/cli.mjs install
 node device-agent/cli.mjs status
 ```
 
-配对命令从标准输入读取一行一次性配对码。不要把密钥、登录令牌或带令牌的链接写入命令行。设备凭证以明文保存在用户私有目录下的 credential.json（0600），仅依赖操作系统文件权限。同一用户下的进程可以读取，勿上传或分享该文件。安装程序将执行模块和依赖复制到数据目录的 app 文件夹，不依赖源码目录持续挂载。更新代码后重新运行 install，之前手动启动的状态页会停止。
+登录时由系统浏览器回调本机随机端口，完成后立即停止监听。不要把密钥、登录令牌或带令牌的链接写入命令行。设备凭证以明文保存在用户私有目录下的 credential.json（0600），仅依赖操作系统文件权限。同一用户下的进程可以读取，勿上传或分享该文件。安装程序将执行模块和依赖复制到数据目录的 app 文件夹，不依赖源码目录持续挂载。更新代码后重新运行 install，之前手动启动的状态页会停止。
 
 - macOS 数据目录为 `~/Library/Application Support/Rainbow Mates Agent/`。
 - Linux 数据目录为 `~/.local/share/rainbow-mates-agent/`。
 - `config.json` 只保存登记信息、授权和资源映射，应由当前用户独占，权限 0600。更改后执行 `node device-agent/cli.mjs restart` 生效。
 - `state.json` 保存连接状态，`execution-<deviceId>.sqlite` 保存操作去重和待确认回执。不要将这些文件同步到其他设备。
-- `node device-agent/cli.mjs uninstall` 卸载本机用户服务，保留数据。要永久撤销访问，在已登录客户端点击「撤销」。重新配对时先撤销旧设备，再运行 pair 命令并在末尾加入 `--replace`，重新确认各项授权并执行 install。
+- `node device-agent/cli.mjs uninstall` 卸载本机用户服务，保留数据。要永久撤销访问，在已登录客户端点击「撤销」。重新登录时先撤销旧设备，再运行 login 命令并在末尾加入 `--replace`，重新确认各项授权并执行 install。
 
 ## 验证跨设备服务
 
@@ -60,6 +60,6 @@ node device-agent/cli.mjs status
 
 ## 选择是否提供计算
 
-默认不开启模型推理。要为记忆检索提供本地向量，先在项目根目录执行 `npm run setup:partner-model`，再执行 `node device-agent/cli.mjs enable encoder`。要提供任务推理，先在本机安装并登录对应 CLI，再执行 `node device-agent/cli.mjs enable codex` 或 `node device-agent/cli.mjs enable deepseek`。启用后云端可在任务授权范围内使用本机的已登录账户，可能产生费用。更改后执行 restart；首次配对尚未安装时执行 install。关闭能力使用 `node device-agent/cli.mjs disable encoder codex deepseek` 并重启。
+默认不开启模型推理。要为记忆检索提供本地向量，先在项目根目录执行 `npm run setup:partner-model`，再执行 `node device-agent/cli.mjs enable encoder`。要提供任务推理，先在本机安装并登录对应 CLI，再执行 `node device-agent/cli.mjs enable codex` 或 `node device-agent/cli.mjs enable deepseek`。启用后云端可在任务授权范围内使用本机的已登录账户，可能产生费用。更改后执行 restart；首次登录尚未安装时执行 install。关闭能力使用 `node device-agent/cli.mjs disable encoder codex deepseek` 并重启。
 
 任务接收方使用本机路径和凭证，服务端保留所有角色记忆。掉线重连会重发尚未确认的服务结果。进程在外部操作中断时结果标为未知，应先查实际状态，禁止直接重复同一操作。

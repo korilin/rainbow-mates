@@ -1,15 +1,17 @@
 import { recordedDelivery } from '../../shared/channel-delivery.mjs'
 
+let sessionProof
+
 async function responseFor(active, path, { method = 'GET', body, signal } = {}) {
   const response = await fetch(path.startsWith('/v2/') ? path : '/v1' + path, {
     method,
     headers: {
-      Authorization: 'Bearer ' + active.key,
+      ...(active.key ? {Authorization: 'Bearer ' + active.key} : {'X-Rainbow-Web':sessionProof}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: signal ? AbortSignal.any([active.abort.signal, signal]) : active.abort.signal,
-    credentials: 'omit',
+    credentials: active.key ? 'omit' : 'same-origin',
     cache: 'no-store',
     redirect: 'error'
   })
@@ -18,7 +20,7 @@ async function responseFor(active, path, { method = 'GET', body, signal } = {}) 
     const message = result?.error?.message || result?.error || result?.message
     const error = new Error(
       response.status === 401
-        ? 'API key 无效。'
+        ? '登录已失效，请重新登录 GitHub。'
         : typeof message === 'string'
           ? message
           : '请求失败（HTTP ' + response.status + '）。'
@@ -61,4 +63,18 @@ export function sendRecorded(active,envelope) {
 
 export async function sendMessage(active, binding, message) {
   return request({ ...active, key: binding.credential }, '/v2/messages', { method: 'POST', body: message })
+}
+
+export async function loggedIn() {
+  const response=await fetch('/auth/session',{headers:{'X-Rainbow-Web':'1'},cache:'no-store'})
+  const data=await response.json()
+  if(!response.ok)throw Error(data.error||'无法检查登录状态。')
+  sessionProof=data.proof
+  const label=document.querySelector('.session span')
+  if(label && data.login)label.textContent='@'+data.login
+  return data.authenticated
+}
+export async function logout() {
+  const response=await fetch('/auth/logout',{method:'POST',headers:{'X-Rainbow-Web':sessionProof}})
+  if(!response.ok && response.status!==401) throw Error('退出登录失败。')
 }

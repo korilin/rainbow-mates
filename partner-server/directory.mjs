@@ -148,7 +148,6 @@ export class Directory {
       return inference.setPaused(body.paused)
     }
     if(method==='POST' && path==='/v3/services') return {result:await this.fleet.service(body,device.id)}
-    if(method==='POST' && path==='/v3/pair-code') return this.fleet.code(body.kind)
     if(method==='DELETE' && path.startsWith('/v3/devices/')) return this.fleet.revoke(segment(path.slice(12)))
     throw problem('接口不存在。',404)
   }

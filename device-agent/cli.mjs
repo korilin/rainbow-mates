@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline/promises'
+import { githubLogin } from '../shared/github-login.mjs'
 import { home, configFile, check, checkDirectory, saveJSON, readConfig, endpoint, initialConfig, credential, workspaces } from './config.mjs'
 import { createServices } from './services.mjs'
 import { install, uninstall, restart } from './install.mjs'
@@ -12,24 +12,24 @@ import { runAgent } from './agent.mjs'
 process.umask(0o077)
 async function main(command, args) {
   checkDirectory(home)
-  if (command === 'pair') {
+  if (command === 'login') {
     const base = endpoint(args[0])
     const name = args[1] || hostname()
-    check(!existsSync(configFile) || args.includes('--replace'), '本机已配对。先撤销旧设备权限，再传入 --replace 重新配对。')
+    check(!existsSync(configFile) || args.includes('--replace'), '本机已登录。请先撤销旧设备，再传入 --replace 重新登录。')
     check(name.trim() && name.length <= 80,'设备名无效')
-    if (process.stdin.isTTY) process.stderr.write('输入一次性设备配对码后回车\n')
-    const input = createInterface({input:process.stdin, terminal:false})
-    const code = (await input[Symbol.asyncIterator]().next()).value?.trim()
-    input.close()
-    check(code && code.length <= 128,'请通过标准输入提供一次性配对码')
-    const response = await fetch(base + '/v3/pair', {method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),
-      headers:{'content-type':'application/json'},body:JSON.stringify({kind:'agent',name,code})})
-    check(response.ok,'配对失败，请检查配对码类型、时效与服务地址。HTTP ' + response.status)
-    const {deviceId,accountId,token} = await response.json()
+    console.log('请在浏览器中使用 GitHub 登录。')
+    const {deviceId,accountId,token}=await githubLogin(base,'agent',name)
     const config = initialConfig(base,name,deviceId,accountId)
+    if(existsSync(configFile)){
+      const old=readConfig()
+      if(old.base===base && old.accountId===accountId){
+        for(const field of ['runtimes','encoder','services','workspaces','statusPort','statusOperators','modelDirectory'])
+          if(old[field]!==undefined)config[field]=old[field]
+      }
+    }
     credential(config,token)
     saveJSON(configFile,config)
-    console.log('已配对',name,deviceId)
+    console.log('已登录',name,deviceId)
     return
   }
   if (command === 'run') return runAgent()
@@ -66,7 +66,7 @@ async function main(command, args) {
     console.log('配置已更新，请执行 install 或 restart 生效')
     return
   }
-  check(['check','install','restart'].includes(command),'用法: node device-agent/cli.mjs pair|check|install|status|enable|disable|restart|uninstall')
+  check(['check','install','restart'].includes(command),'用法: node device-agent/cli.mjs login|check|install|status|enable|disable|restart|uninstall')
   check(credential(config)?.length >= 16,'缺少合法凭证')
   workspaces(config)
   if (command === 'install') install()

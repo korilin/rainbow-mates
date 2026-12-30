@@ -38,16 +38,16 @@ async function fixture(t) {
     const app = new Conversations({store,partner,references:new References(),defaultDirectory:root})
     clients.push(app)
     if (code) {
-      const settings = await partner.pair(server,code,id)
+      const {token,...device}=fleet.issue({kind:'client',name:id})
+      const settings={...device,partnerUrl:server,partnerApiKey:token}
       store.mutate(state => Object.assign(state.settings,settings))
     }
     await app.refreshPartner()
     assert.equal(app.partnerError,'')
     return app
   }
-  const a = await connect('studio',fleet.code('client').code)
-  const {code} = await a.dispatch('pairCode',{kind:'client'})
-  const b = await connect('book',code)
+  const a = await connect('studio',true)
+  const b = await connect('book',true)
   return {a,b,connect,server,root}
 }
 

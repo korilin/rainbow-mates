@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react'
-import { Laptop, KeyRound, RefreshCw, Copy } from 'lucide-react'
+import React, { useState } from 'react'
+import { Laptop, RefreshCw } from 'lucide-react'
 
 const api = window.rainbow
 const verbs = {status:'查看状态',ensure_running:'启动并检查',logs:'读取日志'}
@@ -38,24 +38,15 @@ function ServiceReceipt({result}) {
 
 export function DevicePanel({partner,onError}) {
   const [busy,setBusy] = useState(false)
-  const [key,setKey] = useState(null)
   const [receipt,setReceipt] = useState(null)
   const [confirm,setConfirm] = useState(null)
-  const [copied,setCopied] = useState(false)
-  useEffect(() => {
-    if (!key) return
-    const timer = setTimeout(() => setKey(null), Math.max(0,new Date(key.expiresAt).getTime() - Date.now()))
-    return () => clearTimeout(timer)
-  }, [key])
   const run = async (name,payload,description) => {
     setBusy(true)
     setReceipt(null)
     setConfirm(null)
-    setCopied(false)
     onError('')
     try {
       const result = await api.run(name,payload)
-      if (name === 'pairCode') setKey(result)
       if (name === 'service') setReceipt({description,result:result.result ?? result})
     } catch (error) { onError(error.message) }
     finally { setBusy(false) }
@@ -72,22 +63,11 @@ export function DevicePanel({partner,onError}) {
       <p className="dialog-note">今日已启动 {partner.inference.usage.reduce((n,row)=>n+row.n,0)} / {partner.inference.limits.day} 次 · 单次任务可能多次请求模型。暂停不终止正在执行的任务。</p>
     </div>}
     <div className="partner-actions">
-      <button type="button" className="secondary-button" onClick={() => run('pairCode',{kind:'client'})}>
-        <KeyRound size={14}/> 配对客户端
-      </button>
-      <button type="button" className="secondary-button" onClick={() => run('pairCode',{kind:'agent'})}>添加执行设备</button>
+      <small>在其他设备上登录同一 GitHub 账号即可同步。</small>
       <button type="button" className="secondary-button" onClick={() => run('syncDirectory')}>
         <RefreshCw size={14}/>刷新
       </button>
     </div>
-    {key && <div className="pairing-code">
-      <strong>{key.code}</strong>
-      <button type="button" className="secondary-button" onClick={async () => {
-        try { await navigator.clipboard.writeText(key.code); setCopied(true) }
-        catch { onError('请选中并手动复制配对码。') }
-      }}><Copy size={13}/> {copied ? '已复制' : '复制'}</button>
-      <small>仅在自己的设备上使用 · {new Date(key.expiresAt).toLocaleTimeString()} 过期</small>
-    </div>}
     {partner.devices.map(device => <div className="device-block" key={device.id}>
       <div className="device-row">
         <Laptop size={16}/>

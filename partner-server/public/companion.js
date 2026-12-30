@@ -1,7 +1,7 @@
 import { channelOutbox } from '/shared/channel-delivery.mjs'
 import { subscribeChannel } from './channel-connection.mjs'
 import { messageText } from './message-text.mjs'
-import { bindPrivate, privateMessage, request, sendRecorded } from './partner-api.js'
+import { loggedIn, logout, bindPrivate, privateMessage, request, sendRecorded } from './partner-api.js'
 
 const element = (id) => document.getElementById(id)
 const login = element('login')
@@ -40,7 +40,6 @@ function reset() {
   chat.hidden = true
   messages.replaceChildren()
   compose.value = ''
-  element('api-key').value = ''
   element('portrait').removeAttribute('src')
   notice()
 }
@@ -157,10 +156,10 @@ function selectRole(id) {
   notice()
   void connectView(context).catch((error) => report(context, error))
 }
-async function connect(key) {
-  if (!key) return
+async function connect() {
+  if (!await loggedIn()) return
   reset()
-  const active = { key, abort: new AbortController() }
+  const active = { abort: new AbortController() }
   session = active
   notice('正在连接…')
   try {
@@ -205,9 +204,7 @@ async function send(context, event) {
 }
 element('login-form').addEventListener('submit', (event) => {
   event.preventDefault()
-  const key = element('api-key').value.trim()
-  element('api-key').value = ''
-  void connect(key)
+  location.assign('/auth/github?view=companion&role='+encodeURIComponent(requestedRole||''))
 })
 element('composer').addEventListener('submit', (event) => {
   event.preventDefault()
@@ -237,7 +234,7 @@ async function reconnect() {
   } catch (error) { report(context,error) }
 }
 element('reload').addEventListener('click',reconnect)
-element('disconnect').addEventListener('click', reset)
+element('disconnect').addEventListener('click', async()=>{await logout();reset()})
 picker.addEventListener('change', () => selectRole(picker.value))
 quiet.addEventListener('click', () => {
   if (!view) return
@@ -257,12 +254,5 @@ window.addEventListener('pagehide', reset)
 window.addEventListener('message', (event) => {
   if (!window.opener || event.origin !== location.origin || event.source !== window.opener) return
   if (event.data?.type === 'companion-disconnect') reset()
-  if (
-    event.data?.type === 'companion-connect' &&
-    event.data.roleId === requestedRole &&
-    typeof event.data.key === 'string'
-  ) {
-    void connect(event.data.key)
-  }
 })
-if (window.opener) window.opener.postMessage({ type: 'companion-ready', roleId: requestedRole }, location.origin)
+void connect().catch(e=>notice(e.message,true))
