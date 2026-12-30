@@ -2,37 +2,38 @@ import { canonicalDelivery,deliveryStatus,receiptText } from '../task-receipt.mj
 import { taskObservationOperation, taskObservationSource } from './task-state.mjs'
 import { deliveryOperation } from './delivery.mjs'
 import { sourceScene } from './source-scene.mjs'
-import { dialogueQuestion, possibleAnswer, calendarSpans, citedCalendarTime, contextualBody, needsReplyHistory, namedReply, replyPairAllowed, objectInReply, replySentence, scheduleAnswer, selectAntecedent } from './event.mjs'
-import { reconcileLateReplies, recheckDialogueAnswers, commitDialogueAnswer } from './late-replies.mjs'
+import { normalizeSlot } from './event.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync } from 'node:fs'
 import { encoderVersion, dimension } from './encoder.mjs'
 
-const knownFromSource = (operation, now) => operation.organizing ? now : Math.max(operation.contextReceivedAt ?? -Infinity,...operation.sources.map(s => s.received_at))
-// The same predicate is used to maintain and seek the partial index. Noise in
-// a busy room never consumes the question budget.
-const sceneQuestion = `kind IN ('user','role') AND body IS NOT NULL AND
-  (instr(body,'哪天') OR instr(body,'何时') OR instr(body,'什么时候') OR instr(body,'几日') OR instr(body,'几号') OR instr(body,'几点') OR
-   instr(body,'排期') OR instr(body,'怎么排') OR instr(body,'安排') OR instr(body,'时间') OR instr(body,'多久') OR instr(lower(body),'when')) AND
-  (instr(body,'？') OR instr(body,'?') OR instr(body,'哪天') OR instr(body,'何时') OR instr(body,'什么时候') OR instr(body,'几号') OR instr(body,'怎么排'))`
-export const originalVersionSql=`SELECT coalesce(max(version),1) AS version FROM original_reply_interpretation
-  WHERE memory_id=? AND noticed_at<=?`
-const questionBudget=64
+const knownFromSource = (operation, now) => operation.organizing ? now : Math.max(...operation.sources.map(s => s.received_at))
 export const day = 86_400_000
-export const retentionFloor = 20
-export const halfLife = (importance, complexity, count) => Math.min(Math.max(importance - complexity + count, 1), 10) ** 2
+export const halfLife = importance => importance>=8 ? 120 : 30
 export const strength = (row, now) => row.start_strength * 0.5 ** (
-  Math.max(0, now - row.started_at) / day / halfLife(row.importance, row.complexity, row.recall_count))
+  Math.max(0, now - row.started_at) / day / halfLife(row.importance))
 export const eligible = (row, now) => row?.state === 'active' && (row.valid_until === null || row.valid_until > now)
-  && (row.evidence === 'delivery' || strength(row, now) >= retentionFloor)
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' })
-export const terms = text => [...new Set(Array.from(segmenter.segment(text.normalize('NFKC').toLowerCase()))
-  .filter(part => part.isWordLike).map(part => part.segment))].slice(0, 128)
-export const exactTerms = text => [...new Set((text.normalize('NFKC').toLowerCase()
-  .match(/[a-z0-9]+(?:[_./:@-][a-z0-9]+)+|\b[a-z]+\d+[a-z0-9]*\b/g) || []))].slice(0, 48)
-
+export function terms(text) {
+  const normalized=text.normalize('NFKC').toLowerCase()
+  const result=new Set()
+  for (const part of segmenter.segment(normalized)) {
+    if (part.isWordLike) result.add(part.segment)
+    if (result.size>=128) break
+  }
+  // Character pairs preserve short cues across segmentation boundaries.
+  let prev=''
+  for (const c of normalized) {
+    if (/[\p{L}\p{N}]/u.test(c)) {
+      if (prev) result.add(prev+c)
+      prev=c
+    } else if (!/\s/u.test(c)) prev=''
+    if (result.size>=512) break
+  }
+  return [...result]
+}
 // A single-valued assertion conflicts only with a different value for the
 // same subject under the same typed conditions and temporal applicability.
 function singleValue(operation) {
@@ -41,16 +42,11 @@ function singleValue(operation) {
   const candidates = fields.filter(s => ['value','amount','status'].includes(s.slot))
   if (candidates.length !== 1) return null
   const scalar = candidates[0]
-  let value = scalar.normalizedValue
-  if (scalar.slot === 'status') {
-    if (/^(已完成|完成|成功|success|completed)$/iu.test(value)) value = 'completed'
-    else if (/^(失败|failure|failed)$/iu.test(value)) value = 'failed'
-    else return null
-  }
+  const value=scalar.normalizedValue
   const qualifiers = fields.filter(s => !['alias','value','amount','result','status','speaker','place'].includes(s.slot))
     .map(s => [s.slot,s.normalizedValue])
   for (const t of operation.times.filter(t => t.role !== 'spoken_at')) {
-    qualifiers.push([t.role,t.startMs,t.endMs,t.precision,t.timezone,t.rule ?? (t.startMs == null ? t.rawText : null)])
+    qualifiers.push([t.role,t.startMs,t.endMs,t.precision,t.timezone,t.resolution==='recurring' ? t.rule : t.startMs==null ? t.rawText : null])
   }
   return {field:scalar.slot,value,qualifiers:JSON.stringify(qualifiers.map(q=>JSON.stringify(q)).sort())}
 }
@@ -62,14 +58,11 @@ export function openMemoryDatabase(filename, readOnly = false) {
 }
 
 export class MemoryDatabase {
-  constructor(filename) {
-    this.filename = filename
-    this.db = openMemoryDatabase(filename)
-    this.db.function('answers_schedule_question',{deterministic:true},(body,start,end,question,date)=>{
-      if (!body || !question) return 0
-      return Number(scheduleAnswer(replySentence(body,{start,end}),question)?.date===date)
-    })
-    chmodSync(filename, 0o600)
+  constructor(filename,sharedDb) {
+    this.filename=filename
+    this.db=sharedDb ?? openMemoryDatabase(filename)
+    this.ownsConnection=!sharedDb
+    if (this.ownsConnection && filename!==':memory:') chmodSync(filename, 0o600)
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA secure_delete = ON;
@@ -82,6 +75,7 @@ export class MemoryDatabase {
         kind TEXT NOT NULL, known_from INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS memory_active ON memory(owner, state);
+      CREATE INDEX IF NOT EXISTS memory_expiry ON memory(owner,valid_until) WHERE state='active' AND valid_until IS NOT NULL;
       CREATE INDEX IF NOT EXISTS memory_fact ON memory(owner, fact_key, subject, scope, state);
       CREATE TABLE IF NOT EXISTS vectors (
         memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL,
@@ -89,10 +83,6 @@ export class MemoryDatabase {
         PRIMARY KEY (memory_id, encoder, segment)
       ) STRICT;
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(memory_id UNINDEXED, owner UNINDEXED, words);
-      CREATE TABLE IF NOT EXISTS fields (
-        owner TEXT NOT NULL, field TEXT NOT NULL, memory_id TEXT NOT NULL REFERENCES memory(id),
-        PRIMARY KEY(owner, field, memory_id)
-      ) STRICT;
       CREATE TABLE IF NOT EXISTS source (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, id TEXT NOT NULL, ref TEXT NOT NULL,
         kind TEXT NOT NULL, speaker TEXT NOT NULL, body TEXT, scope TEXT, at INTEGER NOT NULL, event_id TEXT NOT NULL,
@@ -123,19 +113,7 @@ export class MemoryDatabase {
     `)
     this.db.exec(`
         CREATE INDEX IF NOT EXISTS source_scene ON source(owner,space_id,at,seq);
-        CREATE INDEX IF NOT EXISTS source_schedule_questions ON source(owner,space_id,at,seq) WHERE ${sceneQuestion};
-        CREATE TABLE IF NOT EXISTS event_reference(
-          memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL, root_seq INTEGER NOT NULL REFERENCES source(seq),
-          antecedent_seq INTEGER REFERENCES source(seq), PRIMARY KEY(memory_id,version)
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS answered_reference ON event_reference(antecedent_seq,root_seq);
         CREATE INDEX IF NOT EXISTS source_replies ON source(owner,space_id,reply_to);
-        CREATE TABLE IF NOT EXISTS disputed_reply(
-          memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL, noticed_at INTEGER NOT NULL, PRIMARY KEY(memory_id,version)
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS original_reply_interpretation(
-          memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL, noticed_at INTEGER NOT NULL, PRIMARY KEY(memory_id,version)
-        ) STRICT;
         CREATE TABLE IF NOT EXISTS memory_slot(
           owner TEXT NOT NULL, memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL,
           slot TEXT NOT NULL, ordinal INTEGER NOT NULL, raw_value TEXT NOT NULL, normalized_value TEXT NOT NULL,
@@ -146,7 +124,7 @@ export class MemoryDatabase {
           owner TEXT NOT NULL, memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL,
           time_role TEXT NOT NULL, ordinal INTEGER NOT NULL, raw_text TEXT NOT NULL,
           anchor_source INTEGER NOT NULL REFERENCES source(seq), timezone TEXT, start_ms INTEGER, end_ms INTEGER,
-          precision TEXT NOT NULL, resolution TEXT NOT NULL, rule TEXT, calendar TEXT,
+          precision TEXT NOT NULL, resolution TEXT NOT NULL, rule TEXT, calendar TEXT, local_start TEXT, local_end TEXT,
           PRIMARY KEY(memory_id,version,time_role,ordinal)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS time_lookup ON memory_time(owner,time_role,start_ms,end_ms);
@@ -177,7 +155,6 @@ export class MemoryDatabase {
         CREATE TABLE IF NOT EXISTS event_passage(
           memory_id TEXT NOT NULL REFERENCES memory(id), version INTEGER NOT NULL, source_seq INTEGER NOT NULL REFERENCES source(seq),
           start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL CHECK(end_offset > start_offset),
-          alignment TEXT CHECK(alignment IS NULL OR json_valid(alignment)),
           PRIMARY KEY(memory_id,version,source_seq)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS passage_source ON event_passage(source_seq,memory_id,version);
@@ -194,12 +171,16 @@ export class MemoryDatabase {
           PRIMARY KEY(memory_id,version)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS revision_lookup ON memory_revision(owner,known_from,known_until);
+        CREATE TABLE IF NOT EXISTS pending_context(
+          source_seq INTEGER PRIMARY KEY REFERENCES source(seq), owner TEXT NOT NULL, space_id TEXT NOT NULL, at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS pending_context_space ON pending_context(owner,space_id,at);
         CREATE TABLE IF NOT EXISTS extraction_progress(
           source_seq INTEGER PRIMARY KEY REFERENCES source(seq), generation INTEGER NOT NULL, cursor INTEGER NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS extraction_anchor(
           source_seq INTEGER NOT NULL REFERENCES source(seq), ordinal INTEGER NOT NULL, start INTEGER NOT NULL,
-          end INTEGER NOT NULL CHECK(end>start), PRIMARY KEY(source_seq,ordinal)
+          end INTEGER NOT NULL CHECK(end>start), fingerprint TEXT NOT NULL, PRIMARY KEY(source_seq,ordinal)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS extraction_span ON extraction_anchor(source_seq,start,end);
         CREATE TABLE IF NOT EXISTS event_proposal(
@@ -207,35 +188,9 @@ export class MemoryDatabase {
           memory_id TEXT NOT NULL REFERENCES memory(id), PRIMARY KEY(owner,root_seq,ordinal)
         ) STRICT;
     `)
-    if (!this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_reply_source'")) {
-      this.db.function('needs_schedule_history',{deterministic:true},text=>Number(typeof text==='string' && needsReplyHistory(text)))
-      this.transaction(()=>this.db.exec(`
-        CREATE TABLE IF NOT EXISTS schedule_reply_source(
-          source_seq INTEGER PRIMARY KEY REFERENCES source(seq), owner TEXT NOT NULL,space_id TEXT NOT NULL,at INTEGER NOT NULL
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS schedule_reply_order ON schedule_reply_source(owner,space_id,at,source_seq);
-        CREATE TRIGGER IF NOT EXISTS clear_schedule_reply AFTER UPDATE OF body ON source WHEN NEW.body IS NULL
-          BEGIN DELETE FROM schedule_reply_source WHERE source_seq=NEW.seq; END;
-        INSERT OR IGNORE INTO schedule_reply_source SELECT seq,owner,space_id,at FROM source
-          WHERE kind IN ('user','role') AND space_id IS NOT NULL AND body IS NOT NULL AND json_extract(scene,'$.replyIntent') IS NOT 'independent' AND needs_schedule_history(body);
-      `))
-    }
-    this.db.exec(`CREATE TABLE IF NOT EXISTS reply_field_range(memory_id TEXT NOT NULL,version INTEGER NOT NULL,
+    this.db.exec(`CREATE TABLE IF NOT EXISTS field_range(memory_id TEXT NOT NULL,version INTEGER NOT NULL,
       slot TEXT NOT NULL,ordinal INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,
-      PRIMARY KEY(memory_id,version,slot,ordinal)) STRICT;
-`)
-    if (!this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dialogue_turn'")) {
-      this.db.function('dialogue_turn_type',{deterministic:true},text=>dialogueQuestion(text) ? 'question' : possibleAnswer(text) ? 'statement' : null)
-      this.transaction(()=>this.db.exec(`
-        CREATE TABLE dialogue_turn(source_seq INTEGER PRIMARY KEY REFERENCES source(seq),owner TEXT NOT NULL,
-          space_id TEXT NOT NULL,at INTEGER NOT NULL,type TEXT NOT NULL) STRICT;
-        CREATE INDEX dialogue_turn_order ON dialogue_turn(owner,space_id,type,at,source_seq);
-        CREATE TRIGGER clear_dialogue_turn AFTER UPDATE OF body ON source WHEN NEW.body IS NULL
-          BEGIN DELETE FROM dialogue_turn WHERE source_seq=NEW.seq; END;
-        INSERT INTO dialogue_turn SELECT seq,owner,space_id,at,dialogue_turn_type(body) FROM source WHERE
-          kind IN ('user','role') AND space_id IS NOT NULL AND body IS NOT NULL AND dialogue_turn_type(body) IS NOT NULL;
-      `))
-    }
+      PRIMARY KEY(memory_id,version,slot,ordinal)) STRICT;`)
     this.run('INSERT OR IGNORE INTO index_state VALUES(1,?)', encoderVersion)
   }
 
@@ -271,23 +226,22 @@ export class MemoryDatabase {
   run(sql, ...values) { return this.db.prepare(sql).run(...values) }
 
   transaction(work) {
-    this.db.exec('BEGIN IMMEDIATE')
+    // A SAVEPOINT can be nested in the owning channel transaction or stand alone.
+    this.db.exec('SAVEPOINT memory_write')
     try {
-      const result = work()
-      this.db.exec('COMMIT')
+      const result=work()
+      this.db.exec('RELEASE memory_write')
       return result
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      this.db.exec('ROLLBACK TO memory_write; RELEASE memory_write')
       throw error
     }
   }
 
-  capture(owner, eventId, sources, now, publishedRecall) {
+  capture(owner, eventId, sources, now) {
     if (!sources.length) return
     this.transaction(() => {
       this.touch(owner, now)
-      const changes=new Map()
-      const newQuestions=[]
       for (const source of sources) {
         if (!source.body?.trim()) continue
         const stored = this.run(`INSERT OR IGNORE INTO source(owner,id,ref,kind,speaker,body,scope,at,event_id,
@@ -295,44 +249,35 @@ export class MemoryDatabase {
           owner, source.id, source.ref, source.kind, source.speaker, source.body, source.scope ?? null,
           source.at ?? now, eventId, source.spaceId ?? null, source.spaceName ?? null, source.speakerName ?? null,
           source.replyTo ?? null, source.timezone ?? null, source.scene ? JSON.stringify(source.scene) : null, source.receivedAt ?? now)
-        if (stored.changes && ['task','tool'].includes(source.kind) && ['success','failure'].includes(source.receiptStatus)) {
+        if (!stored.changes) {
+          const original=this.get('SELECT body,speaker,kind,space_id FROM source WHERE owner=? AND id=?',owner,source.id)
+          if (original?.body!=null && (original.body!==source.body || original.kind!==source.kind ||
+              original.speaker!==source.speaker || original.space_id!==(source.spaceId ?? null)))
+            throw new Error('同一来源 ID 不能覆盖原文或归属。')
+          continue
+        }
+        if (['task','tool'].includes(source.kind) && ['success','failure'].includes(source.receiptStatus)) {
           this.run('INSERT INTO source_receipt VALUES(?,?)',stored.lastInsertRowid,source.receiptStatus)
         }
-        if (stored.changes && taskObservationSource(source)) {
+        if (taskObservationSource(source)) {
           const root=this.get('SELECT * FROM attributed_source WHERE seq=?',stored.lastInsertRowid)
           this.apply(owner,taskObservationOperation(root),now)
           this.run('UPDATE source SET consumed=1 WHERE seq=?',root.seq)
         }
-        if (stored.changes && source.kind==='delivery') this.recordDelivery(owner,stored.lastInsertRowid,source.delivery,now)
+        if (source.kind==='delivery') this.recordDelivery(owner,stored.lastInsertRowid,source.delivery,now)
         // A late explicit parent may resolve an earlier incomplete event. Re-extract that same event.
-        if (stored.changes && source.spaceId) {
-          if (['role','user'].includes(source.kind)) {
-            const answer=source.scene?.replyIntent!=='independent' && needsReplyHistory(source.body)
-            const at=source.at ?? now
-            const type=dialogueQuestion(source.body) ? 'question' : possibleAnswer(source.body) ? 'statement' : null
-            if (type) this.run('INSERT INTO dialogue_turn VALUES(?,?,?,?,?)',stored.lastInsertRowid,owner,source.spaceId,at,type)
-            if (type==='question') newQuestions.push(stored.lastInsertRowid)
-            if (answer) this.run('INSERT INTO schedule_reply_source VALUES(?,?,?,?)',stored.lastInsertRowid,owner,source.spaceId,at)
-            const change=changes.get(source.spaceId) ?? {firstSeq:stored.lastInsertRowid,since:at,latestAnswer:-Infinity}
-            change.batchInversion ||= at<=change.latestAnswer
-            change.since=Math.min(change.since,at)
-            if (answer) change.latestAnswer=Math.max(change.latestAnswer,at)
-            changes.set(source.spaceId,change)
-          }
-          const children=this.all(`SELECT seq FROM source WHERE owner=? AND space_id=? AND reply_to=? AND body IS NOT NULL`,
-            owner,source.spaceId,source.id)
+        if (source.spaceId) {
+          const children=this.all(`SELECT seq FROM source WHERE owner=? AND space_id=? AND reply_to=? AND body IS NOT NULL
+            UNION SELECT source_seq FROM pending_context WHERE owner=? AND space_id=? AND at>?`,
+            owner,source.spaceId,source.id,owner,source.spaceId,source.at ?? now)
           for (const {seq} of children) {
+            this.run('DELETE FROM pending_context WHERE source_seq=?',seq)
             this.run(`INSERT INTO extraction_progress VALUES(?,1,0) ON CONFLICT(source_seq)
               DO UPDATE SET generation=generation+1,cursor=0`,seq)
             this.run('UPDATE source SET consumed=0 WHERE seq=?',seq)
           }
         }
       }
-      for (const seq of newQuestions) {
-        const q=this.get('SELECT * FROM source WHERE seq=?',seq)
-        recheckDialogueAnswers(this,owner,q,q.at,now,{arrivedBefore:seq})
-      }
-      for (const [space,change] of changes) reconcileLateReplies(this,owner,space,change,now,publishedRecall)
     })
   }
 
@@ -372,58 +317,33 @@ export class MemoryDatabase {
     return this.all('SELECT * FROM attributed_source WHERE owner=? AND consumed=0 AND seq<=? ORDER BY seq LIMIT ?', owner, through, limit)
   }
 
-  replyHistory(owner, root) {
-    if (!root?.space_id || sourceScene(root)?.replyIntent==='independent') return {rows:[],complete:true}
-    const implicit=!root.reply_to && needsReplyHistory(root.body)
-    const answered=`EXISTS(SELECT 1 FROM event_reference r JOIN source a ON a.seq=r.root_seq
-      JOIN event_passage p USING(memory_id,version) JOIN memory_time t USING(memory_id,version)
-      JOIN slot_evidence e ON e.memory_id=t.memory_id AND e.version=t.version AND e.slot=t.time_role AND e.ordinal=t.ordinal
-      WHERE r.antecedent_seq=s.seq AND a.at<? AND p.source_seq=r.root_seq
-        AND NOT EXISTS(SELECT 1 FROM disputed_reply d WHERE d.memory_id=r.memory_id AND d.version=r.version)
-        AND t.time_role='target_time' AND t.resolution='resolved' AND e.derivation='direct' AND e.source_seq=r.root_seq
-        AND answers_schedule_question(a.body,p.start_offset,p.end_offset,s.body,t.raw_text))`
-    const prior = this.all(`SELECT s.*,${implicit ? answered : '0'} AS answered FROM attributed_source s
-      WHERE s.owner=? AND s.space_id=? AND s.body IS NOT NULL AND s.at<=? AND s.seq<>? ORDER BY s.at DESC,s.seq DESC LIMIT 12`,
-      ...(implicit ? [root.at] : []),owner,root.space_id,root.at,root.seq)
-    const reply = root.reply_to && this.get(`SELECT * FROM attributed_source WHERE owner=? AND space_id=? AND id<>? AND id=? AND body IS NOT NULL`,
-      owner, root.space_id, root.id, root.reply_to)
-    const since=/刚才|刚刚|方才/u.test(root.body) ? root.at-day : Number.MIN_SAFE_INTEGER
-    const named=namedReply(root.body)
-    // Apply reliable recipient exclusions before the candidate budget. Open
-    // group questions and textual address remain candidates for adjudication.
-    const implicitRoute=`json_extract(s.scene,'$.audienceSource') IS NOT 'explicit'
-      OR json_extract(s.scene,'$.audience') IS NULL OR json_extract(s.scene,'$.audience') IN ('group',?)`
-    const questions=implicit ? this.all(`SELECT s.*,${answered} AS answered
-      FROM source s INDEXED BY source_schedule_questions WHERE ${sceneQuestion} AND owner=? AND space_id=? AND at BETWEEN ? AND ? AND seq<>?
-      ${named ? '' : "AND ("+implicitRoute+") AND NOT "+answered}
-      ORDER BY at DESC,seq DESC LIMIT ?`,root.at,owner,root.space_id,since,root.at,root.seq,
-      ...(named ? [] : [root.speaker,root.at]),questionBudget+1) : []
-    const relationClosed=`EXISTS(SELECT 1 FROM event_reference r JOIN source a ON a.seq=r.root_seq
-      JOIN memory_slot f ON f.memory_id=r.memory_id AND f.version=r.version AND f.slot='relation'
-      WHERE r.antecedent_seq=s.seq AND a.at<? AND NOT EXISTS
-        (SELECT 1 FROM disputed_reply d WHERE d.memory_id=r.memory_id AND d.version=r.version))`
-    const dialogue=possibleAnswer(root.body) && !root.reply_to ? this.all(`SELECT s.* FROM dialogue_turn d JOIN source s ON s.seq=d.source_seq
-      WHERE d.owner=? AND d.space_id=? AND d.type='question' AND d.at BETWEEN ? AND ? AND s.speaker<>?
-      AND (json_extract(s.scene,'$.audienceSource') IS NOT 'explicit' OR json_extract(s.scene,'$.audience') IN ('group',?) OR ?)
-      AND NOT ${relationClosed} ORDER BY d.at DESC,d.source_seq DESC LIMIT ?`,owner,root.space_id,since,root.at,root.speaker,root.speaker,Number(named),root.at,questionBudget+1) : []
-    const rows=[...new Map([...prior,...dialogue,...questions,...(reply ? [reply] : [])].map(s=>[s.id,s])).values()]
-      .sort((a,b)=>a.at-b.at || a.seq-b.seq)
-    const inquiry=rows.filter(q=>dialogueQuestion(q.body))
-    for (const q of inquiry) {
-      q.relationAnswered=Boolean(this.get(`SELECT ${relationClosed} AS closed FROM source s WHERE s.seq=?`,root.at,q.seq)?.closed)
+  replyHistory(owner,root) {
+    if (!root?.space_id) return {rows:[]}
+    // Include the reply chain before the recency window. Never join through
+    // the current roster: a past observation remains part of this owner's history.
+    const chain=new Map([[root.id,root]])
+    let target=root.reply_to
+    while (target && !chain.has(target) && chain.size<=16) {
+      const row=this.get(`SELECT * FROM attributed_source WHERE owner=? AND space_id=? AND id=? AND body IS NOT NULL`,
+        owner,root.space_id,target)
+      if (!row) break
+      chain.set(row.id,row)
+      target=row.reply_to
     }
-    return {rows,since,complete:questions.length<=questionBudget,dialogueComplete:dialogue.length<=questionBudget}
+    chain.delete(root.id)
+    const prior=this.all(`SELECT * FROM attributed_source WHERE owner=? AND space_id=? AND body IS NOT NULL
+      AND (at<? OR (at=? AND seq<?)) ORDER BY at DESC,seq DESC LIMIT 64`,
+      owner,root.space_id,root.at,root.at,root.seq)
+    return {rows:[...chain.values(),...prior]}
   }
 
   contextSources(owner,root,history=this.replyHistory(owner,root)) {
     if (!root) return []
-    const parent=history.binding?.parent ?? selectAntecedent(root,history)
-    const prior=history.rows.slice(-12).reverse()
     const result = new Map()
     let budget = 16_000
-    for (const row of [...(parent ? [parent] : []), ...prior]) {
+    for (const row of history.rows) {
       if (!budget || result.has(row.id)) continue
-      const body = row.id === parent?.id ? row.body : row.body.slice(-budget)
+      const body = row.body.slice(-budget)
       result.set(row.id, { ...row, body, ...(body!==row.body && {originalBody:row.body}) })
       budget = Math.max(0, budget - body.length)
     }
@@ -443,17 +363,20 @@ export class MemoryDatabase {
   locateExtraction(owner, root, operation) {
     if (!operation.root) return
     const {start,end}=operation.passage
-    const earlier=this.all(`SELECT a.ordinal,p.memory_id FROM extraction_anchor a LEFT JOIN event_proposal p
+    // Several events may share a sentence. Stable identification uses the
+    // quoted fields, not a guessed sentence split or a model-generated title.
+    const fingerprint=createHash('sha256').update(JSON.stringify([operation.kind,
+      operation.slots.filter(s=>s.derivation==='direct').map(s=>[s.slot,s.start,s.end,s.normalizedValue]).sort(),
+      operation.times.filter(t=>t.derivation==='direct').map(t=>[t.role,t.start,t.end]).sort()])).digest('hex')
+    const matches=this.all(`SELECT a.ordinal,a.fingerprint,p.memory_id FROM extraction_anchor a LEFT JOIN event_proposal p
       ON p.root_seq=a.source_seq AND p.ordinal=a.ordinal AND p.owner=?
       WHERE a.source_seq=? AND a.start<? AND a.end>?`,owner,root.seq,end,start)
-    if (earlier.length>1 || earlier[0]?.memory_id && operation.op!=='add' &&
-        !operation.targets.some(target=>target.id===earlier[0].memory_id)) {
-      throw new Error('变更后的提案与既有事件定位不一致，请按原事件分开修订。')
-    }
-    operation.eventIndex=earlier[0]?.ordinal ?? this.get(
+    const prior=matches.find(m=>operation.targets.some(t=>t.id===m.memory_id)) ?? matches.find(m=>m.fingerprint===fingerprint)
+    operation.eventIndex=prior?.ordinal ?? this.get(
       'SELECT coalesce(max(ordinal)+1,0) AS next FROM extraction_anchor WHERE source_seq=?',root.seq).next
-    this.run(`INSERT INTO extraction_anchor VALUES(?,?,?,?) ON CONFLICT(source_seq,ordinal)
-      DO UPDATE SET start=excluded.start,end=excluded.end`,root.seq,operation.eventIndex,start,end)
+    this.run(`INSERT INTO extraction_anchor VALUES(?,?,?,?,?) ON CONFLICT(source_seq,ordinal)
+      DO UPDATE SET start=excluded.start,end=excluded.end,fingerprint=excluded.fingerprint`,
+      root.seq,operation.eventIndex,start,end,fingerprint)
   }
 
   candidateSources(owner, candidates) {
@@ -486,92 +409,31 @@ export class MemoryDatabase {
 
   passagesFor(owner, id, version) {
     const rows = this.all(`SELECT s.id,s.kind AS sourceKind,s.speaker AS speakerId,s.speaker_name AS speakerName,
-      s.body,s.at,s.timezone,p.alignment,p.start_offset AS start,p.end_offset AS end
+      s.body,s.at,s.timezone,p.start_offset AS start,p.end_offset AS end
       FROM event_passage p JOIN version_source v USING(memory_id,version,source_seq) JOIN source s ON s.seq=p.source_seq
       WHERE p.memory_id=? AND p.version=? AND s.owner=? AND s.body IS NOT NULL`, id, version, owner)
     return rows.filter(({body,start,end}) => start>=0 && start<end && end<=body.length)
-      .map(({body,alignment:encoded,start,end,...source}) => {
-        const alignment=encoded && JSON.parse(encoded)
-        if (alignment) ({start,end}=alignment.statement)
-        return {...source,start,end,body:body.slice(start,end),calendarSpans:calendarSpans(body,start,end),...(alignment && {alignment})}
-      })
-  }
-
-  scheduleWitness(owner,id,version) {
-    // Both the root and any antecedent used to identify the subject must belong
-    // to this exact, audience-checked version. An unrelated prior chat is insufficient.
-    const source=this.get(`SELECT s.id,s.kind,s.speaker,s.speaker_name,s.body,s.scene,s.reply_to,p.alignment,p.start_offset AS start,p.end_offset AS end,
-      parent.id AS replyId,parent.body AS replyBody,parent.scene AS replyScene,parent.speaker AS replySpeaker,parent.speaker_name AS replySpeakerName
-      FROM event_passage p JOIN version_source v USING(memory_id,version,source_seq) JOIN source s ON s.seq=p.source_seq
-      LEFT JOIN event_reference r ON r.memory_id=p.memory_id AND r.version=p.version AND r.root_seq=s.seq
-      LEFT JOIN version_source bound ON bound.memory_id=p.memory_id AND bound.version=p.version AND bound.source_seq=r.antecedent_seq
-      LEFT JOIN source parent ON parent.seq=bound.source_seq AND parent.owner=s.owner AND parent.space_id=s.space_id AND parent.body IS NOT NULL
-      WHERE s.owner=? AND p.memory_id=? AND p.version=? AND s.body IS NOT NULL`,owner,id,version)
-    if (!source) return
-    // Uniqueness was established at write time. Recheck recipient identity
-    // from the bound version without reopening the group's entire history.
-    const parent=source.replyId && {id:source.replyId,body:source.replyBody,scene:source.replyScene,speaker:source.replySpeaker,speaker_name:source.replySpeakerName}
-    const bound=parent && (!source.scene || !parent.scene || replyPairAllowed(source,parent,replySentence(source.body,source)))
-    const alignment=source.alignment && JSON.parse(source.alignment)
-    return {sourceId:source.id,sourceKind:source.kind,speakerId:source.speaker,speakerName:source.speaker_name,
-      body:source.body,...(alignment ? {...alignment.statement,alignment} : {start:source.start,end:source.end}),...(bound && {replyId:source.replyId,replyBody:source.replyBody,replyScene:source.replyScene && JSON.parse(source.replyScene),
-        replySpeakerId:source.replySpeaker,replySpeakerName:source.replySpeakerName})}
+      .map(({body,start,end,...source}) => ({...source,start,end,body:body.slice(start,end)}))
   }
 
   describeVersion(row, includeReport) {
-    const id = row.id ?? row.memory_id
-    const keys = [id, row.version]
-    const quotes = this.all(`SELECT e.slot,e.ordinal,e.derivation,e.quote,s.id AS sourceId,
-      CASE WHEN t.time_role IS NOT NULL AND e.derivation IN ('direct','context') THEN s.body END AS timeSource,
-      CASE WHEN e.derivation='metadata' AND t.time_role='occurred_at' AND t.anchor_source=s.seq
-        AND s.kind IN ('task','task_state') AND s.speaker='system' AND s.space_id=s.scope AND s.scope GLOB 'task:*'
-        THEN s.at END AS executorAt,
-      p.alignment,p.start_offset AS passageStart,p.end_offset AS passageEnd FROM slot_evidence e JOIN source s ON s.seq=e.source_seq
-      LEFT JOIN memory_time t ON t.memory_id=e.memory_id AND t.version=e.version AND t.time_role=e.slot AND t.ordinal=e.ordinal
+    const id=row.id ?? row.memory_id
+    const keys=[id,row.version]
+    const quotes=this.all(`SELECT e.slot,e.ordinal,e.derivation,e.quote,s.id AS sourceId,
+      p.start_offset AS passageStart,p.end_offset AS passageEnd,f.start,f.end
+      FROM slot_evidence e JOIN source s ON s.seq=e.source_seq
+      LEFT JOIN field_range f USING(memory_id,version,slot,ordinal)
       LEFT JOIN event_passage p ON p.memory_id=e.memory_id AND p.version=e.version AND p.source_seq=e.source_seq
-      WHERE e.memory_id=? AND e.version=?`, ...keys)
-    const ranges=this.all('SELECT * FROM reply_field_range WHERE memory_id=? AND version=?',...keys)
-    for (const q of quotes) {
-      const range=ranges.find(r=>r.slot===q.slot && r.ordinal===q.ordinal)
-      if (range) q.field={start:range.start,end:range.end}
-      if (!q.alignment || q.derivation!=='direct') continue
-      const binding=JSON.parse(q.alignment)
-      q.field=binding[['deadline','target_time'].includes(q.slot)?'date':q.slot]
-      if (q.slot==='object' && binding.category) q.field={...q.field,category:binding.category}
-    }
+      WHERE e.memory_id=? AND e.version=?`,...keys)
     const evidence = (slot, ordinal) => quotes.filter(q => q.slot === slot && q.ordinal === ordinal)
-      .map(({ sourceId, quote, derivation,field }) => ({ sourceId, quote, derivation,...field }))
+      .map(({ sourceId,quote,derivation,start,end })=>({sourceId,quote,derivation,...(start!=null && {start,end})}))
     let slots = this.all(`SELECT slot,ordinal,raw_value AS rawValue,normalized_value AS normalizedValue,derivation
       FROM memory_slot WHERE memory_id=? AND version=? ORDER BY slot,ordinal`, ...keys)
       .map(row => ({ ...row, evidence: evidence(row.slot, row.ordinal) }))
-    const rootId=quotes.find(q=>q.slot==='speaker' && q.derivation==='metadata')?.sourceId
-    let unbound
-    const replyField=s=>s.slot==='relation' || s.slot==='object' || row.kind==='plan' && s.slot==='action'
-    if (rootId && slots.some(s=>replyField(s) && s.evidence.some(e=>e.sourceId!==rootId))) {
-      const witness=this.scheduleWitness(row.owner,id,row.version)
-      const text=witness && replySentence(witness.body,witness)
-      const linked=witness?.replyBody && scheduleAnswer(text,witness.replyBody)
-      slots=slots.filter(slot=>{
-        if (!replyField(slot)) return true
-        slot.evidence=slot.evidence.filter(e=>e.sourceId===rootId ||
-          witness && e.sourceId===witness.replyId && (slot.slot==='action' ? linked?.action===slot.rawValue : slot.slot==='relation' ? witness.replyBody.slice(e.start,e.end)===slot.rawValue : objectInReply(slot.rawValue,text,witness.replyBody)))
-        if (slot.evidence.length) return true
-        unbound={text:text || '',speaker:witness?.speakerId || ''}
-        return false
-      })
-    }
     const times = this.all(`SELECT t.time_role AS role,t.ordinal,t.raw_text AS rawText,t.timezone,t.start_ms AS startMs,
-      t.end_ms AS endMs,t.precision,t.resolution,t.rule,t.calendar,s.id AS anchorSource FROM memory_time t
+      t.end_ms AS endMs,t.precision,t.resolution,t.rule,t.calendar,t.local_start AS localStart,t.local_end AS localEnd,s.id AS anchorSource FROM memory_time t
       JOIN source s ON s.seq=t.anchor_source WHERE t.memory_id=? AND t.version=? ORDER BY t.time_role,t.ordinal`, ...keys)
       .map(time => {
-        const cited = quotes.filter(q=>q.slot===time.role && q.ordinal===time.ordinal && q.timeSource && q.quote.includes(time.rawText))
-        const executorTime=time.role==='occurred_at' && quotes.some(q=>q.slot===time.role && q.ordinal===time.ordinal
-          && q.executorAt!=null && time.startMs===q.executorAt && time.endMs===q.executorAt+1
-          && q.quote===new Date(q.executorAt).toISOString() && time.rawText===q.quote)
-        if (time.role!=='spoken_at' && !executorTime && (time.startMs!=null || time.resolution==='recurring') && !cited.some(q=>{
-          const start=q.field?.start ?? q.passageStart ?? 0, end=q.field?.end ?? q.passageEnd ?? q.timeSource.length
-          return citedCalendarTime(q.timeSource.slice(start,end),time.rawText,q.quote,calendarSpans(q.timeSource,start,end))?.text===time.rawText
-        })) Object.assign(time,{resolution:'unresolved',precision:'unknown',startMs:null,endMs:null,rule:null})
         return {...time,rule:time.rule ? JSON.parse(time.rule) : null,evidence:evidence(time.role,time.ordinal)}
       })
     const claim = (row.kind === 'result' || slots.some(s=>s.slot==='relation')) && this.get(`SELECT c.basis,c.quote,s.id AS sourceId,s.speaker AS speakerId,
@@ -584,10 +446,10 @@ export class MemoryDatabase {
     const passages=includeReport ? this.passagesFor(row.owner,id,row.version) : []
     let report
     if (passages.length===1) {
-      const {id:sourceId,sourceKind,speakerId,speakerName,start,end,body:quote,alignment}=passages[0]
-      report={sourceId,sourceKind,speakerId,speakerName,start,end,quote,...(alignment && {alignment})}
+      const {id:sourceId,sourceKind,speakerId,speakerName,start,end,body:quote}=passages[0]
+      report={sourceId,sourceKind,speakerId,speakerName,start,end,quote}
     }
-    return { kind: row.kind, slots, times, ...(unbound && {unbound}), ...(origin && {origin}), ...(report && {report}), ...(claim && {claim}), ...(delivery && {delivery:JSON.parse(delivery.body)}), knownFrom: row.known_from, knownUntil: row.known_until ?? null }
+    return { kind: row.kind, slots, times, ...(origin && {origin}), ...(report && {report}), ...(claim && {claim}), ...(delivery && {delivery:JSON.parse(delivery.body)}), knownFrom: row.known_from, knownUntil: row.known_until ?? null }
   }
 
   contradictions(row,now,asOf,disclosableVersions) {
@@ -632,10 +494,8 @@ export class MemoryDatabase {
       const successor=row.replacement_id===row.id ? row.id+'/'+(row.version+1) : row.replacement_id+'/1'
       if (!disclosableVersions.has(successor)) description.knownUntil=null
     }
-    const {unbound,...detail}=description
-    if (unbound) reasons.push('unresolved_object_reference')
-    return { ...detail, id: row.id, version: row.version, body: unbound ? contextualBody(unbound.text,detail.times) : row.body,
-      factKey:unbound ? '发言' : row.fact_key, subject:unbound ? unbound.speaker : row.subject,
+    return { ...description, id: row.id, version: row.version, body:row.body,
+      strength:row.start_strength==null ? 1 : strength(row,now)/100, factKey:row.fact_key, subject:row.subject,
       scope: row.scope, cardinality: row.cardinality, evidence: row.evidence, validUntil: row.valid_until,
       importance: row.importance, complexity: row.complexity, sources, reasons, directEvidenceAt }
   }
@@ -665,21 +525,17 @@ export class MemoryDatabase {
     return new Set(rows.filter(row=>allowRow({...row,sources:JSON.parse(row.sources)})).map(row=>row.id+'/'+row.version))
   }
 
-  rowsFor(owner, matches, now, scope, { asOf, originalSchedule, disclosableVersions, includeReport, reportSource } = {}) {
+  rowsFor(owner, matches, now, scope, { asOf, disclosableVersions, includeReport, reportSource } = {}) {
     return matches.flatMap(({ id, version }) => {
       let row = this.row(owner, id)
-      if (row?.version!==version && this.get('SELECT 1 FROM disputed_reply WHERE memory_id=? AND version=? AND noticed_at<=?',id,version,asOf ?? now)) return []
-      if (originalSchedule && (!eligible(row,now) || version !== this.get(originalVersionSql,id,asOf ?? now).version)) return []
-      if ((originalSchedule || reportSource && asOf==null) && row?.version!==version && eligible(row,now)) {
-        // Both a question about the original schedule and a reply to its source can identify a superseded version.
+      if (reportSource && asOf==null && row?.version!==version && eligible(row,now)) {
         row=this.get('SELECT *,memory_id AS id FROM memory_revision WHERE owner=? AND memory_id=? AND version=?',owner,id,version)
       } else if (asOf != null && row && (row.version !== version || row.state !== 'active')) {
         row = this.get(`SELECT *,memory_id AS id FROM memory_revision WHERE owner=? AND memory_id=? AND version=?
           AND known_from<=? AND known_until>?`, owner, id, version, asOf, asOf)
       } else if (!eligible(row, now) || row.version !== version || asOf != null && row.known_from > asOf) return []
-      if (!row || originalSchedule && (asOf!=null && row.known_from>asOf ||
-          row.valid_until!=null && row.valid_until<=(asOf ?? now))) return []
-      const described = this.describe(row, now, scope, originalSchedule ? row.known_from : asOf, disclosableVersions, includeReport)
+      if (!row) return []
+      const described = this.describe(row, now, scope, asOf, disclosableVersions, includeReport)
       return described && (!reportSource || described.report?.sourceId===reportSource) ? [described] : []
     })
   }
@@ -699,22 +555,24 @@ export class MemoryDatabase {
       this.run('INSERT INTO slot_evidence VALUES(?,?,?,?,?,?,?)', id, version, name, ordinal,
         field.source.seq, field.quote, field.derivation)
       if (Number.isSafeInteger(field.start) && Number.isSafeInteger(field.end))
-        this.run('INSERT INTO reply_field_range VALUES(?,?,?,?,?,?)',id,version,name,ordinal,field.start,field.end)
+        this.run('INSERT INTO field_range VALUES(?,?,?,?,?,?)',id,version,name,ordinal,field.start,field.end)
       return ordinal
     }
     for (const field of operation.slots) {
       this.run('INSERT INTO memory_slot VALUES(?,?,?,?,?,?,?,?)', owner, id, version, field.slot, next(field.slot, field),
         field.rawValue, field.normalizedValue, field.derivation)
     }
+    // Model-generated tags aid recall but never become citable facts.
+    let aliasIndex=ordinals.get('alias') ?? 0
+    for (const alias of new Set(operation.aliases)) {
+      this.run('INSERT INTO memory_slot VALUES(?,?,?,?,?,?,?,?)',owner,id,version,'alias',aliasIndex++,
+        alias,normalizeSlot(alias),'inferred')
+    }
     for (const time of operation.times) {
       const ordinal = next(time.role, time)
-      if (time.anchorEvidence) {
-        const { source, quote, derivation } = time.anchorEvidence
-        this.run('INSERT OR IGNORE INTO slot_evidence VALUES(?,?,?,?,?,?,?)', id, version, time.role, ordinal, source.seq, quote, derivation)
-      }
-      this.run('INSERT INTO memory_time VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', owner, id, version, time.role, ordinal,
+      this.run('INSERT INTO memory_time VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', owner, id, version, time.role, ordinal,
         time.rawText, time.anchorSource, time.timezone, time.startMs, time.endMs, time.precision, time.resolution,
-        time.rule ? JSON.stringify(time.rule) : null, time.calendar ?? null)
+        time.rule ? JSON.stringify(time.rule) : null, time.calendar ?? null,time.localStart ?? null,time.localEnd ?? null)
     }
     const scalar = singleValue(operation)
     if (scalar) this.run('INSERT INTO single_value VALUES(?,?,?,?,?)',id,version,scalar.field,scalar.qualifiers,scalar.value)
@@ -722,18 +580,14 @@ export class MemoryDatabase {
       this.run('INSERT INTO result_claim VALUES(?,?,?,?,?)',id,version,operation.claim.source.seq,operation.claim.basis,operation.claim.quote)
     }
     if (operation.passage) {
-      this.run('INSERT INTO event_passage VALUES(?,?,?,?,?,?)', id, version, operation.root.seq,
-        operation.passage.start, operation.passage.end,operation.alignment ? JSON.stringify(operation.alignment) : null)
+      this.run('INSERT INTO event_passage VALUES(?,?,?,?,?)', id, version, operation.root.seq,
+        operation.passage.start, operation.passage.end)
     }
     for (const source of operation.sources) this.run('INSERT INTO version_source VALUES(?,?,?)', id, version, source.seq)
-    if (operation.reference!==undefined)
-      this.run('INSERT INTO event_reference VALUES(?,?,?,?)',id,version,operation.root.seq,
-        operation.sources.some(s=>s.seq===operation.reference) ? operation.reference : null)
   }
 
   clearIndex(id) {
     this.run('DELETE FROM vectors WHERE memory_id=?', id)
-    this.run('DELETE FROM fields WHERE memory_id=?', id)
     this.run('DELETE FROM memory_fts WHERE memory_id=?', id)
   }
 
@@ -743,9 +597,10 @@ export class MemoryDatabase {
   }
 
   index(owner, id, version, operation) {
-    const words = [operation.body, operation.factKey, ...operation.aliases, ...operation.slots.map(s => s.rawValue)].join(' ')
-    this.run('INSERT INTO memory_fts VALUES(?,?,?)', id, owner, terms(words).join(' '))
-    for (const field of exactTerms(words)) this.run('INSERT INTO fields VALUES(?,?,?)', owner, field, id)
+    const metadata=[operation.factKey,...operation.aliases,...operation.slots.map(s=>s.rawValue)]
+    const original=operation.passage && operation.root.body.slice(operation.passage.start,operation.passage.end)
+    const words=new Set([...terms(operation.body),...terms(original || ''),...terms(metadata.join(' '))])
+    this.run('INSERT INTO memory_fts VALUES(?,?,?)',id,owner,[...words].join(' '))
     if (operation.vectors) this.putVectors(id, version, operation.vectors)
   }
 
@@ -779,15 +634,13 @@ export class MemoryDatabase {
         }
       }
       for (const operation of operations) {
-        if (operation.dialogueAnswer) {
-          commitDialogueAnswer(this,owner,operation,now,page)
-          continue
-        }
         if (page) this.locateExtraction(owner,root,operation)
         this.apply(owner, operation, now)
       }
       if (page) this.run(`INSERT INTO extraction_progress VALUES(?,?,?) ON CONFLICT(source_seq)
         DO UPDATE SET cursor=excluded.cursor`,root.seq,page.generation,page.next)
+      if (page?.hold && root.space_id) this.run('INSERT OR IGNORE INTO pending_context VALUES(?,?,?,?)',
+        root.seq,owner,root.space_id,root.at)
       const complete=page && page.next<root.body.length ? [] : batch
       for (const source of complete) this.run('UPDATE source SET consumed=1 WHERE owner=? AND seq=?', owner, source.seq)
       const through = complete.at(-1)?.seq ?? 0
@@ -800,12 +653,12 @@ export class MemoryDatabase {
   }
 
   apply(owner, operation, now) {
+    for (const s of operation.sources) {
+      if (!this.get('SELECT 1 FROM source WHERE owner=? AND id=? AND seq=? AND body IS NOT NULL',owner,s.id,s.seq))
+        throw new Error('引用来源已失效或不属于该角色。')
+    }
     const targets = this.resolveTargets(owner, operation, now)
     const [old] = targets
-    if (operation.op === 'forget') {
-      this.erase(old, 'forgotten', now)
-      return
-    }
     if (operation.op === 'score') {
       this.run('UPDATE memory SET importance=?, complexity=?, start_strength=?, started_at=?, updated_at=? WHERE id=?',
         operation.importance, operation.complexity, strength(old, now), now, now, old.id)
@@ -815,13 +668,6 @@ export class MemoryDatabase {
       const published = this.get('SELECT memory_id FROM event_proposal WHERE owner=? AND root_seq=? AND ordinal=?',
         owner, operation.root.seq, operation.eventIndex)
       if (published) return
-      if (operation.evidence === 'user' && operation.cardinality === 'single') {
-        const newer = this.get(`SELECT 1 AS found FROM memory m JOIN evidence e ON e.memory_id=m.id JOIN source s ON s.seq=e.source_seq
-          WHERE m.owner=? AND m.state='active' AND m.evidence='user' AND m.fact_key=? AND m.subject=? AND m.scope=?
-          AND s.owner=m.owner AND s.kind='user' AND s.speaker=? AND s.at>? LIMIT 1`,
-        owner, operation.factKey, operation.subject, operation.scope, operation.root.speaker, operation.root.at)
-        if (newer) return
-      }
     }
     const inherits = ['revise', 'merge'].includes(operation.op)
     const sameRecord = ['revise', 'correct'].includes(operation.op)
@@ -863,6 +709,14 @@ export class MemoryDatabase {
     this.index(owner, id, version, operation)
   }
 
+  forget(owner,id,version,now) {
+    return this.transaction(()=>{
+      const row=this.row(owner,id)
+      if (!row || row.version!==version || !['active','expired'].includes(row.state)) throw new Error('记忆版本已变更。')
+      this.erase(row,'forgotten',now)
+    })
+  }
+
   erase(row, state, now) {
     const lineage = this.all(`WITH RECURSIVE ids(id) AS (
       SELECT ? UNION SELECT m.id FROM memory m JOIN ids ON m.replaced_by=ids.id)
@@ -882,7 +736,8 @@ export class MemoryDatabase {
         }
       }
       this.retire(record, state, now)
-      for (const table of ['reply_field_range','original_reply_interpretation','disputed_reply', 'single_value', 'result_claim', 'event_reference', 'event_passage', 'slot_evidence', 'memory_time', 'memory_slot', 'memory_revision', 'version_source', 'evidence']) {
+      this.run('DELETE FROM pending_context WHERE source_seq IN (SELECT root_seq FROM event_proposal WHERE memory_id=?)',record.id)
+      for (const table of ['field_range','single_value', 'result_claim', 'event_passage', 'slot_evidence', 'memory_time', 'memory_slot', 'memory_revision', 'version_source', 'evidence']) {
         this.run('DELETE FROM ' + table + ' WHERE memory_id=?', record.id)
       }
       this.run('UPDATE memory SET body=NULL,fact_key=NULL,subject=NULL,scope=NULL,cardinality=NULL,evidence=NULL WHERE id=?', record.id)
@@ -893,13 +748,17 @@ export class MemoryDatabase {
   }
 
   cleanup(owner, now) {
-    for (const row of this.all("SELECT * FROM memory WHERE owner=? AND state='active'", owner)) {
-      if (!eligible(row, now)) this.erase(row, 'expired', now)
+    for (const row of this.all("SELECT * FROM memory WHERE owner=? AND state='active' AND valid_until<=?", owner, now)) {
+      this.archive(row,row.valid_until,null)
+      this.retire(row,'expired',now)
     }
     // Keep bounded recent discussion for following pronouns and replies. Published evidence survives
     // this window; its lifetime follows the memories that cite it.
     this.run(`UPDATE source SET body=NULL WHERE owner=? AND consumed=1 AND body IS NOT NULL AND received_at<?
-      AND NOT EXISTS(SELECT 1 FROM version_source v WHERE v.source_seq=source.seq)`, owner, now - day * 30)
+      AND NOT EXISTS(SELECT 1 FROM pending_context c WHERE c.source_seq=source.seq)
+      AND NOT EXISTS(SELECT 1 FROM source child WHERE child.owner=source.owner AND child.space_id=source.space_id
+        AND child.reply_to=source.id AND child.consumed=0)
+      AND NOT EXISTS(SELECT 1 FROM version_source v WHERE v.source_seq=source.seq)`, owner, now - day * 7)
   }
 
   use(owner, eventId, resultRef, uses, sent, now) {
@@ -908,7 +767,7 @@ export class MemoryDatabase {
         const row = this.row(owner, use.id)
         if (sent.get(use.id) !== use.version || !eligible(row, now) || row.version !== use.version) continue
         const inserted = this.run('INSERT OR IGNORE INTO receipt VALUES(?,?,?,?,?,?)', owner, row.id, eventId, resultRef, use.reason, now)
-        if (inserted.changes) this.run('UPDATE memory SET recall_count=recall_count+1,start_strength=100,started_at=? WHERE id=?', now, row.id)
+        if (inserted.changes) this.run('UPDATE memory SET recall_count=recall_count+1,start_strength=?,started_at=? WHERE id=?', Math.min(100,strength(row,now)+10), now, row.id)
       }
     })
   }
@@ -928,5 +787,5 @@ export class MemoryDatabase {
   }
 
   discardContext(owner, threadId) { this.run('DELETE FROM injected WHERE owner=? AND thread_id=?', owner, threadId) }
-  close() { this.db.close() }
+  close() { if (this.ownsConnection) this.db.close() }
 }

@@ -11,8 +11,8 @@ import { createReadStream, createWriteStream, statSync, mkdirSync } from 'node:f
 import { pipeline } from 'node:stream/promises'
 import { createGzip, createGunzip } from 'node:zlib'
 
-const magic = Buffer.from('RAINBOW03')
-const names = ['partner.json', 'social.sqlite', 'experience.sqlite']
+const magic = Buffer.from('RAINBOW04')
+const names = ['partner.json', 'social.sqlite']
 const derive = promisify(scrypt)
 
 
@@ -27,11 +27,7 @@ function snapshot(service,directory) {
   // These snapshots are synchronous so no channel mutations interleave.
   writeFileSync(join(directory,'partner.json'),JSON.stringify({...service.data,sessions:{}}),{mode:0o600})
   service.companion.backup(join(directory, 'social.sqlite'))
-  const memory = join(dirname(service.file), 'experience.sqlite')
-  if (existsSync(memory)) {
-    const db = new DatabaseSync(memory, { readOnly: true })
-    try { db.prepare('VACUUM INTO ?').run(join(directory,'experience.sqlite')) } finally { db.close() }
-  }
+
 }
 
 // An encrypted length-prefixed stream avoids materializing the database or

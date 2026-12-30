@@ -4,11 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CompanionCore } from '../partner-server/companion/core.mjs'
-import { publicSelf } from '../partner-server/companion/public-options.mjs'
+import { publicSelf } from '../partner-server/companion/public-experience.mjs'
 import { CognitiveBrain } from '../partner-server/companion/brain.mjs'
-import { Deliberation } from '../partner-server/companion/deliberation.mjs'
-import { MemoryDatabase } from '../partner-server/memory/database.mjs'
-
 function world(t) {
   const directory = mkdtempSync(join(tmpdir(), 'rainbow-self-'))
   let now = Date.UTC(2026, 11, 4, 10)
@@ -105,10 +102,7 @@ const proposal = (candidates, appraisal = {}) => ({ appraisal, candidates })
 const ownWork = (topic) =>
   proposal([candidate('work', { skill: '绘图', topic, utility: 0.9 }), candidate('listen')], {
     focus: '画好第一张示意图',
-    uncertainty: 0.75,
-    novelty: 0.8,
-    goalRelevance: 0.8,
-    goalImpact: 0.4
+    uncertainty: 'medium'
   })
 const quiet = (appraisal) => proposal([candidate('reflect'), candidate('listen')], appraisal)
 
@@ -120,7 +114,7 @@ test('the same work can be selected with or without a bound utterance and each l
     used:[{id:'date',version:1,reason:'确定核对对象'},{id:'document',version:2,reason:'找到便笺'}],
     action:{kind:'update',taskId:'schedule',version:1,instructions:'核对便笺'}}
   const speech = {kind:'speak',optionId:'answer',topic:'窗口',skill:'解释上线时间',audience:'fish',text:'计划周五上线。',
-    factId:'answer',statements:[{memoryId:'date',version:1}],used:[{id:'date',version:1,reason:'回答排期'}]}
+    used:[{id:'date',version:1,reason:'回答排期'}]}
   const publicOptions = [work, speech]
   const pair = candidate('work', {optionId:'task', speechOptionId:'answer', speechConfidence:0.22,
     speechExpectation:'小绿能确认时间', utility:1, confidence:0.94, identityFit:1, effort:0})
@@ -134,9 +128,7 @@ test('the same work can be selected with or without a bound utterance and each l
   assert.throws(() => decide({...pair,speechOptionId:'task'}), {status:422})
   assert.throws(() => decide({...talk,speechOptionId:'answer'}), {status:422})
   assert.throws(() => decide(pair,undefined,[pair,listen]), {status:422})
-  assert.equal(decide(pair,['work']).selected.speech,undefined)
-  assert.equal(decide(pair,['speak']).selected.kind,'speak')
-  assert.equal(decide(pair,['listen']).selected.kind,'listen')
+  for (const only of ['work','speak','listen']) assert.throws(()=>decide(pair,[only]),{status:422})
   const intent = decide(pair)
   assert.deepEqual(intent.selected.speech,{...speech,when:'work_accepted'})
   assert.deepEqual(intent.selected.publicOption,work)
@@ -174,16 +166,7 @@ test('the same work can be selected with or without a bound utterance and each l
   w.reopen()
   assert.deepEqual(w.brain.context(role,event),state)
   assert.equal(JSON.stringify(decide({...pair,speechOptionId:'tampered'}).selected),JSON.stringify(intent.selected))
-  // The role journal committed before its separate memory database saw either reference.
-  const dir = mkdtempSync(join(tmpdir(),'paired-memory-'))
-  const database = new MemoryDatabase(join(dir,'memory.sqlite'))
-  t.after(() => {database.close(); rmSync(dir,{recursive:true,force:true})})
-  for (const [id,version] of [['date',1],['document',2]]) database.run(`INSERT INTO memory
-    (id,owner,version,state,importance,complexity,recall_count,start_strength,started_at,updated_at,kind,known_from)
-    VALUES(?,?,?,'active',5,1,0,100,?,?,'plan',?)`,id,role,version,event.at,event.at,event.at)
-  const replay = new Deliberation({companion:w.core,memory:{database},owner:id=>id,clock:()=>event.at})
-  for (let i = 0; i < 2; i++) assert.deepEqual(replay.committed(role,event.id),response)
-  assert.deepEqual(database.all('SELECT id,recall_count FROM memory ORDER BY id').map(r => [r.id,r.recall_count]),[['date',1],['document',1]])
+  assert.deepEqual(w.core.turnResult(role,event.id),response)
 })
 
 test('the planner owns the choice and sees distinct state after publication and rest', (t) => {
@@ -213,17 +196,15 @@ test('the planner owns the choice and sees distinct state after publication and 
   assert.equal(w.brain.recordPublication('dragon', event.id, receipt), false)
   const after = w.brain.context('dragon', event)
   assert.equal(after.predictions[0].publishedMessageId, 'actual-id')
-  assert.ok(after.drives.connection < before.drives.connection)
-  assert.ok(after.drives.rest > before.drives.rest)
+  assert.deepEqual(after.drives,before.drives)
   assert.equal(after.recentPublicActs, 1)
   w.advance(12 * 3_600_000)
   const rested = w.brain.context('dragon', event)
-  assert.ok(rested.drives.connection > after.drives.connection)
-  assert.ok(rested.drives.rest < after.drives.rest)
+  assert.deepEqual(rested.drives,before.drives)
   assert.equal(rested.recentPublicActs, 0)
   assert.deepEqual(w.choose('dragon', event, options), social)
   assert.throws(() => w.choose('stranger', event, options), { status: 403 })
-  assert.equal(w.choose('fish', event, options, { allowedKinds: ['listen'] }).selected.kind, 'listen')
+  assert.throws(()=>w.choose('fish',event,options,{allowedKinds:['listen']}),{status:422})
   assert.throws(() => w.choose('fish', event, options, { allowedKinds: ['work'] }), { status: 422 })
 })
 
@@ -254,7 +235,7 @@ test('independent outcomes change future predictions, contradict earlier evidenc
   assert.ok(preferWait.predicted < preferWork.predicted)
   const good = w.brain.context('dragon').development
   const bad = w.brain.context('fish').development
-  assert.ok(good.traits.persistence.value > bad.traits.persistence.value)
+  assert.deepEqual(good.traits,bad.traits)
   assert.ok(good.capabilities[0].estimate > 0.7)
   assert.ok(bad.capabilities[0].estimate < 0.3)
   assert.equal(good.history[0].sourceId, 'dragon4')
@@ -267,7 +248,8 @@ test('independent outcomes change future predictions, contradict earlier evidenc
   w.brain.commit('dragon', next, w.choose('dragon', next, ownWork(topic), { allowedKinds: ['work'] }))
   w.brain.recordWork('dragon', next.id)
   w.brain.learnOutcome('dragon', w.outcome('counterexample', 'dragon', 'job5', 'failure'))
-  assert.ok(w.brain.context('dragon').development.traits.persistence.value < before)
+  assert.equal(w.brain.context('dragon').development.traits.persistence.value,before)
+  assert.ok(w.brain.context('dragon').development.capabilities[0].estimate<good.capabilities[0].estimate)
 })
 
 test('a final result supersedes correlated tool receipts; reported stories cannot train another role', (t) => {
@@ -409,7 +391,7 @@ test('a preference citing a provisional tool result loses that vote when the fin
   )
 })
 
-test('every planner proposes an internal alternative; a mention is auditable while silence remains possible', (t) => {
+test('a single action is valid, a mention is auditable while silence remains possible', (t) => {
   const w = world(t)
   const original = w.observe('general')
   const notification = w.observe('cc', { mentionIds: ['dragon'] })
@@ -427,9 +409,8 @@ test('every planner proposes an internal alternative; a mention is auditable whi
   assert.deepEqual(cc.attentionSignals, { mentioned: true, audience: null, sourceId: 'cc' })
   assert.equal(cc.selected.kind, 'listen')
   assert.equal(scores({ ...original, mentionIds: ['dragon'] }).attentionSignals.mentioned,false)
-  assert.throws(() => w.choose('dragon', original, proposal([candidate('work'), candidate('speak')])), {
-    status: 422
-  })
+  assert.equal(w.choose('dragon',original,proposal([candidate('work')])).selected.kind,'work')
+  assert.throws(()=>w.choose('dragon',original,proposal([])),{status:422})
 })
 
 test('a direct social reaction to a published work result is attributable but cannot certify task performance', (t) => {
@@ -465,6 +446,7 @@ test('an audience can hear grounded learned preferences, practiced skills and ha
     privateReflection = '上次无人知晓的感想-PRIVATE'
   const room = { humanIds: ['human:alice'], actorId: 'human:alice', disclosure: 'participants' }
   for (let n = 0; n < 3; n++) {
+    w.advance(86400000)
     const anchor = w.observe('topic' + n, { ...room, text: '请聊聊' + visible + '的工艺。' })
     const choice = w.choose(
       'dragon',
@@ -536,7 +518,7 @@ test('an audience can hear grounded learned preferences, practiced skills and ha
   assert.ok([visible, skill, privateReflection].every((word) => !JSON.stringify(bob).includes(word)))
 })
 
-test('work pressure is spent once on a real work receipt and a silent task does not count as a speech act', (t) => {
+test('work receipt alone does not decide motive satisfaction and a silent task does not count as a speech act', (t) => {
   const w = world(t)
   const e = w.observe('authorized')
   const choice = w.choose('dragon', e, ownWork('绘图'), { allowedKinds: ['work'] })
@@ -547,8 +529,7 @@ test('work pressure is spent once on a real work receipt and a silent task does 
   const after = w.brain.context('dragon', e)
   assert.equal(w.brain.recordWork('dragon', e.id), false)
   assert.equal(w.brain.recordWork('fish', e.id), false)
-  assert.ok(after.drives.rest > before.drives.rest)
-  assert.ok(after.drives.duty < before.drives.duty)
+  assert.deepEqual(after.drives,before.drives)
   assert.equal(after.recentPublicActs, 0)
   assert.equal(after.predictions[0].publishedMessageId, null)
   assert.equal(after.predictions[0].workStartedAt, e.at)
@@ -624,8 +605,7 @@ test('two release checks cannot certify a migration or confer a preference for i
   assert.ok(
     projected.learned.practicedSkills.some((c) => c.kind === 'work' && c.skill === skill && c.practice === 2)
   )
-  assert.equal(projected.learned.preferences[0].topic, topic)
-  assert.equal(projected.learned.preferences[0].inclination, 'approach')
+  assert.deepEqual(projected.learned.preferences,[])
   assert.ok(!JSON.stringify(projected).includes(other))
   reflect('changed-mind', { preferenceEvidence: { stance: 'challenge', sourceIds: ['verified1'] } })
   assert.equal(state().preferences[0].samples, 2)
@@ -671,4 +651,88 @@ test('the planner can keep asking or working at depth twenty without automatic p
   assert.equal(choose('work',personal).selected.kind,'work')
   w.advance(12*3600000)
   assert.equal(choose('ask',personal).selected.kind,'ask')
+})
+
+const feeling=(id,extra={})=>({
+  impact:'threat',intensity:'medium',novelty:'high',needs:{duty:'increased'},support:[id],...extra
+})
+function experience(w,event,appraisal,role='dragon') {
+  const choice=w.choose(role,event,proposal([candidate('listen')],appraisal))
+  return w.core.applyDecision(role,w.core.sceneFor(role,event.id),{participation:'listen'},
+    undefined,()=>w.brain.commit(role,event,choice))
+}
+
+test('one grounded appraisal per observer, one mood projection for all readers, and clock decay without inference',t=>{
+  const w=world(t)
+  const e=w.observe('release')
+  for (const role of ['dragon','fish']) w.core.updateIdentity(role,{baselineValence:.2,baselineArousal:.3})
+  const pressure=feeling(e.id)
+  experience(w,e,pressure)
+  assert.equal(experience(w,e,pressure).duplicate,true)
+  experience(w,e,feeling(e.id,{impact:'benefit',needs:{curiosity:'satisfied'}}),'fish')
+  const snapshot=w.brain.context('dragon')
+  assert.deepEqual(snapshot.affect,{valence:.1,arousal:.375})
+  assert.equal(snapshot.drives.duty,.195)
+  assert.deepEqual(w.core.profile('dragon').affect,snapshot.affect)
+  assert.deepEqual(w.core.context('dragon',w.core.sceneFor('dragon',e.id)).affect,snapshot.affect)
+  assert.equal(w.brain.context('fish').affect.valence,.3)
+  assert.equal(w.brain.context('fish').drives.curiosity,.525)
+  assert.equal(w.core.one('SELECT COUNT(*) n FROM mind_impact').n,2)
+  w.advance(3*3600000)
+  w.reopen()
+  assert.deepEqual(w.brain.context('dragon').affect,{valence:.15,arousal:.327})
+  const wrong=w.observe('wrong')
+  assert.throws(()=>experience(w,wrong,feeling('made-up')),{status:403})
+  assert.throws(()=>experience(w,wrong,pressure),{status:422})
+  assert.throws(()=>experience(w,wrong,feeling('wrong',{needs:{duty:.5}})),{status:422})
+})
+
+test('a repeated appraisal attenuates until a novel event resets that context',t=>{
+  const w=world(t)
+  for (const [id,novelty] of [['a','high'],['b','low'],['c','high']])
+    experience(w,w.observe(id),feeling(id,{contextKey:'deadline',novelty}))
+  const history=w.core.rows('SELECT snapshot FROM mind_impact ORDER BY seq').map(x=>JSON.parse(x.snapshot))
+  assert.deepEqual(history.map(x=>x.repetitions),[0,1,0])
+  assert.ok(history[1].before.valence-history[1].after.valence < .1)
+  assert.equal(w.brain.context('dragon').affect.valence,-.271)
+})
+
+test('corrected receipt removes only its own emotional contribution and replays later experience once',t=>{
+  const w=world(t), role='dragon', e=w.observe('work')
+  w.brain.commit(role,e,w.choose(role,e,ownWork('release')))
+  w.brain.recordWork(role,e.id)
+  const first=w.outcome('tool',role,e.id,'success','tool')
+  w.brain.learnOutcome(role,first)
+  experience(w,w.observe('reflect'),feeling(first.id,{impact:'benefit'}))
+  experience(w,w.observe('dup'),feeling(first.id,{impact:'benefit'}))
+  assert.equal(w.core.profile(role).affect.valence,.1)
+  w.advance(3600000)
+  experience(w,w.observe('other'),feeling('other'))
+  const final=w.outcome('final',role,e.id,'failure')
+  w.brain.learnOutcome(role,final)
+  assert.equal(w.core.profile(role).affect.valence,-.1)
+  assert.equal(w.core.one('SELECT superseded_by FROM mind_impact WHERE source_id=?',first.id).superseded_by,'final')
+  assert.throws(()=>experience(w,w.observe('stale'),feeling(first.id)),{status:422})
+  experience(w,w.observe('current'),feeling(final.id))
+  assert.equal(w.core.profile(role).affect.valence,-.2)
+  assert.equal(w.brain.learnOutcome(role,final),false)
+  w.reopen()
+  assert.equal(w.core.profile(role).affect.valence,-.2)
+})
+
+test('preference growth needs three separate actions, two days and respects a seven-day change limit',t=>{
+  const w=world(t)
+  function learn(i) {
+    const e=w.observe('act'+i)
+    w.brain.commit('dragon',e,w.choose('dragon',e,ownWork('ink')))
+    w.brain.recordWork('dragon',e.id)
+    experience(w,w.observe('reflect'+i),{preferenceEvidence:{stance:'support',sourceIds:[e.id]}})
+    return w.brain.context('dragon').development.preferences[0]
+  }
+  for (let i=0;i<3;i++) assert.equal(learn(i).confidence,.5)
+  w.advance(86400000)
+  assert.equal(learn(3).confidence,.55)
+  assert.equal(learn(4).confidence,.55)
+  w.advance(7*86400000)
+  assert.equal(learn(5).confidence,.6)
 })

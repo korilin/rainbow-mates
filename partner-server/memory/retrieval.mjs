@@ -7,18 +7,14 @@ export class Retrieval {
     this.sequence = 0
   }
 
-  search(...args) { return this.request('search', args) }
-
-  vocabulary(owner, needle, visible) { return this.request('vocabulary', [owner, needle, visible]) }
-
-  request(method, args) {
+  search(...args) {
     if (this.closed) return Promise.reject(new Error('记忆检索已关闭。'))
     if (!this.worker) this.start()
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
       this.requests.set(id, { resolve, reject })
       this.worker.ref()
-      this.worker.postMessage({ id, method, args })
+      this.worker.postMessage({ id, args })
     })
   }
 

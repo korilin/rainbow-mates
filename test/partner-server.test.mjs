@@ -1,4 +1,4 @@
-import { drafting,modelPlan,modelReply,offered,optionsReply } from '../test-support/brain-model.mjs'
+import { drafting,modelPlan,modelReply,reviewing,json,expressionReply } from '../test-support/brain-model.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
@@ -85,7 +85,7 @@ test('channel credentials constrain sender and workspace, messages run using the
     await delay(10)
   }
   assert.deepEqual(outputs.filter(item=>item.type==='message').map(item=>item.text),['你好','收到。'])
-  assert.equal(calls.length,2)
+  assert.deepEqual(calls.map(c=>c.prompt.split('。')[0]),['角色私有决策','角色公开表达','核验公开表达'])
   assert.equal(calls[0].model,'test-model')
   assert.equal(calls[0].binary,'/server-runtime')
   assert.equal(calls[0].writeAccess,false)
@@ -132,11 +132,11 @@ test('native task sessions belong to one role and workspace, running tasks accep
   await assert.rejects(waiting,{name:'AbortError'})
 })
 
-test('receipt survives interruption between observing a message and filing a personal source',async t=>{
+test('observation and personal source share one durable database',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'role-receipt-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   const options={dataDirectory:dir}
-  const first=new PartnerService({...options,createMemory:null})
+  const first=new PartnerService(options)
   const membersAtSend=[{id:'codex',name:'当时的收件人',kind:'role'},{id:'deepseek',name:'抄送的人',kind:'role'},
     {id:'user',name:'发件人',kind:'human'}]
   first.observe({id:'offline',spaceId:'g',visibility:'group',kind:'message',text:'模型离线时说的话',membersAtSend,
@@ -151,32 +151,25 @@ test('receipt survives interruption between observing a message and filing a per
     assert.deepEqual(rows.map(r=>r.body),['模型离线时说的话'])
     assert.deepEqual(JSON.parse(rows[0].scene),{visibility:'group',audience:'codex',audienceKind:'role',audienceSource:'explicit',
       mentionIds:['deepseek'],members:membersAtSend})
-    assert.equal(reopened.companion.undeliveredMemory().length,0)
-    reopened.deliverMemory()
+    assert.equal(reopened.memory.database.db,reopened.companion.db)
     assert.equal(reopened.memory.database.pending(owner).length,1)
   } finally {reopened.close()}
 })
 
-test('one failed personal memory capture survives restart while other listeners receive their copies', async t => {
-  const root=await mkdtemp(join(tmpdir(),'rainbow-memory-delivery-'))
-  const open=()=>new PartnerService({dataDirectory:root,createMemory:null})
-  let service=open()
+test('failed source rolls back the whole observation, retry records each listener once', async t => {
+  const root=await mkdtemp(join(tmpdir(),'rainbow-memory-atomic-'))
+  const service=new PartnerService({dataDirectory:root})
   t.after(async()=>{service.close();await rm(root,{recursive:true,force:true})})
-  const accepted=[]
-  const attach=fail=>{ service.memory={owner:id=>id,close(){},capture(owner,eventId) {
-    if(owner===fail) return false
-    accepted.push([owner,eventId]); return true
-  }} }
-  attach('codex')
-  service.observe({id:'shared',kind:'message',actorId:'user',clientId:'chat',spaceId:'room',visibility:'group',
-    observerIds:['codex','deepseek'],at:Date.now(),timeZone:'Asia/Shanghai',text:'今天一起看排期。'})
-  assert.deepEqual(accepted,[['deepseek','shared']])
-  service.close()
-  service=open()
-  attach(null)
-  service.deliverMemory()
-  service.deliverMemory()
-  assert.deepEqual(accepted,[['deepseek','shared'],['codex','shared']])
+  const msg={id:'shared',kind:'message',actorId:'user',clientId:'chat',spaceId:'room',visibility:'group',
+    observerIds:['codex','deepseek'],at:Date.now(),timeZone:'Asia/Shanghai',text:'今天一起看排期。'}
+  const core=service.companion
+  core.db.exec("CREATE TRIGGER fail_second BEFORE INSERT ON source WHEN (SELECT count(*) FROM source)=1 BEGIN SELECT RAISE(ABORT,'stop'); END")
+  assert.throws(()=>service.observe(msg),/写入失败/)
+  for(const table of ['event','observation','source']) assert.equal(core.one('SELECT count(*) n FROM '+table).n,0)
+  core.db.exec('DROP TRIGGER fail_second')
+  service.observe(msg)
+  service.observe(msg)
+  for(const table of ['observation','source']) assert.equal(core.one('SELECT count(*) n FROM '+table).n,2)
 })
 
 test('a question waiting for earlier memories releases the role, survives retries, and is answered once',async t=>{
@@ -227,7 +220,7 @@ test('the selected public option executes its exact task, earns its own feedback
   ]
   const artifact='验收所选版本的交付'
   const executorInputs=[],publicThoughts=[],privateThoughts=[]
-  let select='核对构建',privateRejects=0
+  let select='核对构建'
   const {request,service,channels}=await workspace(t,async options=>{
     const prompt=options.prompt
     if (prompt.includes('在本任务会话执行已授权工作')) {
@@ -235,34 +228,26 @@ test('the selected public option executes its exact task, earns its own feedback
       options.onDelivered('verified-task-session')
       return {text:artifact,sessionId:'verified-task-session'}
     }
+    if (reviewing(prompt)) return json({valid:true})
     const event=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"members":'))).event
     if (drafting(prompt)) {
       publicThoughts.push({event,prompt})
-      if (event.text===workRequest) return optionsReply(tasks.map(action=>({kind:'work',audience:'group',topic:action.title,action})))
+      if (event.text===workRequest) return expressionReply({action:tasks.find(t=>t.title===select)})
       if (event.text===aboutSelf) {
         const {self}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"self":')))
         assert.match(self.selfDescription,/愿意根据反馈修正看法/)
-        assert.ok(self.changes.some(item=>item.activity==='task' && item.after>item.before))
+        assert.ok(!self.changes.some(item=>item.activity==='task'))
         assert.ok(!prompt.includes(secret))
         assert.ok(!prompt.includes('未公开的长期约定'))
-        return optionsReply([{kind:'speak',audience:'human:bob',text:'一次工作获得验收后，我提高了对这类工作的把握。'}])
+        return expressionReply({text:'我愿意根据反馈修正看法。'})
       }
-      return optionsReply([])
+      throw Error('unexpected expression')
     }
     privateThoughts.push({event,prompt})
     if (event.text===workRequest) {
-      const catalog=offered(prompt)
-      const ref=catalog.find(option=>option.action.title===select)
-      const other=catalog.find(option=>option.action.title!==select)
-      assert.notEqual(ref.optionId,other.optionId)
-      const plan=JSON.parse(modelPlan(prompt,'work',{},ref.optionId).text)
-      plan.candidates.splice(1,0,{...plan.candidates[0],optionId:other.optionId,utility:0,identityFit:0,effort:1})
-      plan.candidates[0].reason=secret
-      plan.appraisal.focus=secret
-      if (privateRejects++===0) plan.candidates[0].action=other.action
-      return {text:JSON.stringify(plan)}
+      return modelPlan(prompt,'work',{intent:{reason:secret},appraisal:{focus:secret}})
     }
-    return modelPlan(prompt,event.text===aboutSelf?'speak':'listen')
+    return modelPlan(prompt,event.text===aboutSelf?'speak':'listen',{intent:{audience:'human:bob'}})
   })
   service.saveRole('codex',role('小龙娘'))
   service.companion.updateIdentity('codex',{selfDescription:'我愿意根据反馈修正看法。',longTermGoals:['未公开的长期约定'],quietStart:0,quietEnd:0})
@@ -297,11 +282,10 @@ test('the selected public option executes its exact task, earns its own feedback
   assert.equal(finished.task.instructions,tasks[1].instructions)
   assert.ok(executorInputs[0].includes(tasks[1].instructions))
   assert.equal(executorInputs.length,1)
-  assert.equal(privateRejects,2)
   const decision=JSON.parse(channels.core.one("SELECT body FROM brain_choice WHERE kind='work'").body)
   assert.deepEqual(decision.selected.publicOption.action,tasks[1])
   assert.equal(decision.selected.skill,finished.task.title)
-  assert.equal(decision.alternatives.filter(o=>o.kind==='work').length,2)
+  assert.equal(decision.alternatives.filter(o=>o.kind==='work').length,1)
   const review={taskId:finished.task.id,version:finished.task.delivery.version,attemptId:finished.task.delivery.attemptId,verdict:'accepted'}
   for(let i=0;i<2;i++) assert.equal((await request('/v2/tasks/review',{method:'POST',key:alice,body:review})).status,200)
   await waitFor(alice,output=>output.task?.status==='done')
@@ -309,7 +293,7 @@ test('the selected public option executes its exact task, earns its own feedback
   assert.deepEqual(service.brain.context('codex').development.capabilities.map(cap=>[cap.skill,cap.samples]),[['核对构建',1]])
   await send(bob,'self',aboutSelf)
   const statement=await waitFor(bob,output=>output.actorId==='codex' && output.replyToId==='self')
-  assert.equal(statement.text,'一次工作获得验收后，我提高了对这类工作的把握。')
+  assert.equal(statement.text,'我愿意根据反馈修正看法。')
   assert.ok(publicThoughts.some(call=>call.event.text===workRequest))
   assert.ok(privateThoughts.some(call=>call.event.text===aboutSelf && call.prompt.includes(secret)))
   assert.equal(publicThoughts.filter(call=>call.event.text===aboutSelf).length,1)
@@ -325,11 +309,11 @@ test('the selected public option executes its exact task, earns its own feedback
 
 test('two role recipients appraise the same public options through their own temperament and affect',async t=>{
   const {request,service,channels}=await workspace(t,async ({prompt})=>{
+    if (reviewing(prompt)) return json({valid:true})
     const event=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"members":'))).event
     if (event.actorId!=='user') return modelReply(prompt,{kind:'listen'})
-    if (drafting(prompt)) return optionsReply([{kind:'speak',audience:'group',text:'我想参加这场讨论。'}])
-    const option=offered(prompt)[0]
-    const {development}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"role":')))
+    if (drafting(prompt)) return expressionReply({text:'我想参加这场讨论。'})
+    const {development}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"self":')))
     return modelPlan(prompt,development.affect.valence>0?'speak':'listen')
   })
   for(const [id,sociability,baselineValence,baselineArousal] of [['codex',0.9,1,0.15],['deepseek',0.1,-1,0.75]]){
@@ -356,10 +340,11 @@ test('the ordinary private chat can state two interests found only in its config
   const privateGoal='尚未宣布的旅行路线'
   let publicInput,privateInput
   const {request,service}=await workspace(t,async ({prompt})=>{
+    if (reviewing(prompt)) return json({valid:true})
     if (drafting(prompt)) {
       publicInput=prompt
       const {self}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"self":')))
-      return optionsReply([{kind:'speak',text:'我喜欢'+self.interests.join('和')+'。'+self.principles[0]+'。我想'+self.longTermGoals[0]+'。'}])
+      return expressionReply({text:'我喜欢'+self.interests.join('和')+'。'+self.principles[0]+'。我想'+self.longTermGoals[0]+'。'})
     }
     privateInput=prompt
     return modelPlan(prompt,'speak')

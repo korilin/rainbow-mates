@@ -1,186 +1,194 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { dimension, encoderVersion } from './encoder.mjs'
-import { eligible, exactTerms, openMemoryDatabase, originalVersionSql, strength, terms } from './database.mjs'
-import { timeWindows } from './query-plan.mjs'
-import { overlapsMemoryTime } from './query-evidence.mjs'
+import { eligible, openMemoryDatabase, strength, terms } from './database.mjs'
+import { overlapsRecurrence } from './time.mjs'
+import { normalizeSlot } from './event.mjs'
 
-const db = openMemoryDatabase(workerData, true)
-const current = db.prepare("SELECT * FROM memory WHERE owner=? AND id=? AND version=? AND state='active'")
-const previous = db.prepare(`SELECT *,memory_id AS id FROM memory_revision WHERE owner=? AND memory_id=? AND version=?
-  AND known_from<=? AND known_until>?`)
-const originalVersion=db.prepare(originalVersionSql)
-const original = db.prepare(`SELECT r.*,r.memory_id AS id FROM memory_revision r JOIN memory m ON m.id=r.memory_id
-  WHERE r.owner=? AND r.memory_id=? AND r.version=? AND m.state='active' AND (m.valid_until IS NULL OR m.valid_until>?)`)
-const selectVectors = db.prepare(`SELECT memory_id AS id, v.version, v.vector FROM memory m JOIN vectors v ON v.memory_id=m.id AND v.version=m.version
+const db=openMemoryDatabase(workerData,true)
+db.function('memory_normalize',{deterministic:true},normalizeSlot)
+const current=db.prepare("SELECT * FROM memory WHERE owner=? AND id=? AND version=? AND state='active'")
+const previous=db.prepare('SELECT *, memory_id AS id FROM memory_revision WHERE owner=? AND memory_id=? AND version=? AND known_from<=? AND known_until>?')
+const missingVectors=db.prepare(`SELECT m.id,m.version FROM memory m WHERE m.owner=? AND m.state='active'
+  AND (m.valid_until IS NULL OR m.valid_until>?) AND m.known_from<=? AND NOT EXISTS (
+    SELECT 1 FROM vectors v WHERE v.memory_id=m.id AND v.version=m.version AND v.encoder=? AND v.dimension=?
+  )`)
+const fieldQuery=db.prepare('SELECT slot,normalized_value AS value,raw_value AS raw FROM memory_slot WHERE owner=? AND memory_id=? AND version=?')
+const timeQuery=db.prepare(`SELECT time_role AS role,timezone,precision,resolution,rule,start_ms AS startMs,end_ms AS endMs
+  FROM memory_time WHERE owner=? AND memory_id=? AND version=?`)
+const vectorQuery=db.prepare(`SELECT m.id,v.version,v.vector FROM memory m JOIN vectors v ON v.memory_id=m.id AND v.version=m.version
   WHERE m.owner=? AND m.state='active' AND v.encoder=? AND v.dimension=?`)
-const lexicalQuery = db.prepare(`SELECT m.id, m.version FROM memory_fts JOIN memory m ON m.id=memory_fts.memory_id
-  WHERE memory_fts MATCH ? AND m.owner=? AND m.state='active' ORDER BY bm25(memory_fts),m.id`)
-// Global FTS document frequencies include private memories. For an audience-bound query the FTS
-// index still supplies candidates, but ordering uses only each authorized document's matching terms.
-const scopedLexical=db.prepare(`SELECT m.id,m.version,memory_fts.words FROM memory_fts JOIN memory m ON m.id=memory_fts.memory_id
+const refQuery=db.prepare(`SELECT v.memory_id AS id,v.version FROM version_source v JOIN source s ON s.seq=v.source_seq
+  WHERE s.owner=? AND s.id=?`)
+const lexQuery=db.prepare(`SELECT m.id,m.version,memory_fts.words FROM memory_fts JOIN memory m ON m.id=memory_fts.memory_id
   WHERE memory_fts MATCH ? AND m.owner=? AND m.state='active'`)
-const denseFloor = 0.49
-const stopWords = new Set(('a an the of is are am was were what who where how which do does did to in at on my i me can should ' +
-  'could would it its he she they their you your and or for during from with as that this before after by about ' +
-  '是否 什么 怎么 如何 之前 上次 一个 这个 那个 时候 可以 哪个 哪些 已经 是否 需要 什么时候 我 的 了 吗').split(' '))
-const keyOf = row => row.id + '/' + row.version
-const byValue = (a, b) => b.value - a.value || a.id.localeCompare(b.id)
+const key=row=>row.id+'/'+row.version
+const compare=(a,b)=>Number(a.pendingDate)-Number(b.pendingDate) || b.value-a.value || a.id.localeCompare(b.id)
 
-function search(owner, query, vector, now, plan, visible) {
-  const channels = []
-  const combined = new Map()
-  const cache = new Map()
-  const originalVersions=new Map()
-  const hasDefiniteDate = db.prepare(`SELECT 1 FROM memory_time WHERE memory_id=? AND version=? AND time_role=?
-    AND resolution IN ('resolved','recurring','deadline') LIMIT 1`)
-  const byWindow = db.prepare(`SELECT memory_id AS id,version,raw_text AS rawText,time_role AS role,timezone,precision,resolution,rule AS ruleJson,
-    start_ms AS startMs,end_ms AS endMs FROM memory_time WHERE owner=? AND time_role=?
-    AND ((start_ms<? AND end_ms>?) OR resolution='recurring')`)
-  const dateSets = plan.times.map(constraint => {
-    const keys = new Set()
-    // Each set contains versions matching any offered date in this one condition.
-    // The intersection below still requires every independent condition.
-    for (const window of timeWindows(constraint)) {
-      for (const row of byWindow.iterate(owner,constraint.role,window.endMs,window.startMs)) {
-        if (overlapsMemoryTime(row,window)) keys.add(keyOf(row))
-      }
-    }
-    return keys
-  })
-  function selected(hit) {
-    const key = keyOf(hit)
-    if (visible && !visible.has(key)) return null
-    if (plan.originalSchedule) {
-      if (!originalVersions.has(hit.id)) originalVersions.set(hit.id,originalVersion.get(hit.id,plan.asOf ?? now).version)
-      if (hit.version!==originalVersions.get(hit.id)) return null
-    }
-    if (!cache.has(key)) {
-      let row = current.get(owner, hit.id, hit.version)
-      if (row && (!eligible(row, now) || plan.asOf !== null && row.known_from > plan.asOf)) row = null
-      if (!row && plan.originalSchedule) row = original.get(owner,hit.id,hit.version,now)
-      else if (!row && plan.asOf !== null) row = previous.get(owner, hit.id, hit.version, plan.asOf, plan.asOf)
-      if (row && plan.asOf != null && row.known_from > plan.asOf) row = null
-      if (row?.valid_until != null && row.valid_until <= (plan.asOf ?? now)) row = null
-      cache.set(key, row)
-    }
-    return cache.get(key)
+function overlaps(time,window) {
+  if (time.resolution==='recurring') {
+    if (window.op==='before') return time.startMs<window.startMs
+    if (window.op==='after') return true
+    return overlapsRecurrence({...time,rule:JSON.parse(time.rule)},window)
   }
-  const inWindow = hit => dateSets.every(set => set.has(keyOf(hit)))
-  const mayContainDate = hit => dateSets.length && dateSets.every((set, i) => set.has(keyOf(hit)) || !hasDefiniteDate.get(hit.id, hit.version, plan.times[i].role))
-  const undated = new Map()
-  function channel(hits, weight) {
-    const seen = new Set()
-    const ranks = []
-    for (const hit of hits) {
-      const key = keyOf(hit)
-      if (seen.has(key) || !selected(hit)) continue
-      if (!inWindow(hit)) {
-        if ((plan.exhaustive || undated.size < 20) && mayContainDate(hit)) undated.set(key, { id: hit.id, version: hit.version, fused: 0 })
-        continue
-      }
-      seen.add(key)
-      ranks.push(hit)
-      if (!plan.list && !plan.exhaustive && ranks.length === 20) break
-    }
-    if (!ranks.length) return
-    channels.push(weight)
-    for (const [index, hit] of ranks.entries()) {
-      const key = keyOf(hit)
-      const item = combined.get(key) || { id: hit.id, version: hit.version, fused: 0 }
-      item.fused += weight / (21 + index)
-      combined.set(key, item)
-    }
-  }
-
-  const structured = new Map()
-  function hint(hit, weight) {
-    const key = keyOf(hit)
-    const item = structured.get(key) || { id: hit.id, version: hit.version, value: 0 }
-    item.value += weight
-    structured.set(key, item)
-  }
-  for (const cue of plan.cues) {
-    const placeholders = cue.values.map(() => '?').join(',')
-    const hits = db.prepare(`SELECT DISTINCT memory_id AS id,version FROM memory_slot
-      WHERE owner=? AND slot=? AND normalized_value IN (${placeholders})`)
-    for (const hit of hits.iterate(owner, cue.slot, ...cue.values)) hint(hit, cue.weight)
-  }
-  for (const set of dateSets) for (const key of set) {
-    const split = key.lastIndexOf('/')
-    hint({ id: key.slice(0, split), version: Number(key.slice(split + 1)) }, 3)
-  }
-  if (plan.list && plan.kind) {
-    const hits = db.prepare("SELECT id,version FROM memory WHERE owner=? AND kind=? AND state='active'")
-    for (const hit of hits.iterate(owner, plan.kind)) hint(hit, 1)
-  }
-  channel([...structured.values()].sort(byValue), 2)
-
-  const words = terms(query).filter(word => !stopWords.has(word)).slice(0, 32)
-  if (words.length) {
-    const phrase = words.map(word => '"' + word.replaceAll('"', '""') + '"').join(' OR ')
-    const lex = visible ? scopedLexical.all(phrase,owner).filter(selected).map(hit=>{
-      const indexed=new Set(hit.words.split(' '))
-      return {id:hit.id,version:hit.version,value:words.filter(term=>indexed.has(term)).length}
-    }).sort(byValue) : lexicalQuery.all(phrase, owner)
-    if (plan.asOf !== null) {
-      const revisions = db.prepare(`SELECT memory_id AS id,version,body,kind FROM memory_revision
-        WHERE owner=? AND known_from<=? AND known_until>?`).all(owner, plan.asOf, plan.asOf)
-      const historical = revisions.map(row => {
-        const indexed = new Set(terms(row.body || ''))
-        return { ...row, value: words.filter(word => indexed.has(word)).length }
-      }).filter(hit => hit.value || plan.list && hit.kind === plan.kind).sort(byValue)
-      lex.unshift(...historical)
-    }
-    channel(lex, 1)
-  }
-  const fields = exactTerms(query)
-  if (fields.length) {
-    const hits = db.prepare(`SELECT m.id,m.version,count(*) AS hits FROM fields f JOIN memory m ON m.id=f.memory_id
-      WHERE f.owner=? AND m.state='active' AND f.field IN (${fields.map(() => '?').join(',')})
-      GROUP BY m.id ORDER BY hits DESC,m.id`)
-    channel(hits.iterate(owner, ...fields), 1)
-  }
-  if (vector) {
-    const dense = new Map()
-    for (const row of selectVectors.iterate(owner, encoderVersion, dimension)) {
-      if (!inWindow(row) || !selected(row) || row.vector.byteLength !== dimension * 4) continue
-      const bytes = new DataView(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength)
-      let dot = 0, magnitude = 0
-      for (let index = 0; index < dimension; index++) {
-        const value = bytes.getFloat32(index * 4, true)
-        dot += value * vector[index]
-        magnitude += value * value
-      }
-      const value = dot / Math.sqrt(magnitude)
-      if (!Number.isFinite(value) || value < denseFloor) continue
-      const key = keyOf(row)
-      if (!dense.has(key) || value > dense.get(key).value) dense.set(key, { id: row.id, version: row.version, value })
-    }
-    channel([...dense.values()].sort(byValue), 2)
-  }
-  const maxFusion = channels.reduce((sum, weight) => sum + weight / 21, 0)
-  // Unresolved dates may be proven from the same version's quoted sources during adjudication.
-  return [...combined.values(), ...undated.values()].map(hit => {
-    const row = selected(hit)
-    return { id: hit.id, version: hit.version, fusion: maxFusion ? hit.fused / maxFusion : 0,
-      strength: row.start_strength ? strength(row, now) : 0, importance: row.importance }
-  })
+  if (window.op==='before') return time.endMs<=window.startMs
+  if (window.op==='after') return time.startMs>=window.endMs
+  return time.startMs<window.endMs && window.startMs<time.endMs
 }
 
-const vocabulary = db.prepare(`SELECT memory_id AS id,version,slot,raw_value,normalized_value FROM memory_slot WHERE owner=?
-  AND (instr(?,normalized_value)>0 OR instr(?,lower(replace(raw_value,' ','')))>0)`)
+function cosine(vector,bytes) {
+  if (bytes.length!==dimension*4) return NaN
+  const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  let dot=0, magnitude=0
+  for (let i=0;i<dimension;i++) {
+    const value=data.getFloat32(i*4,true)
+    dot+=value*vector[i]
+    magnitude+=value*value
+  }
+  return dot/Math.sqrt(magnitude)
+}
 
-parentPort.on('message', ({ id, method, args }) => {
+// Audience and hard constraints are checked before each channel's top K.
+// No global BM25 frequencies: even a hidden document must not affect ordering.
+function search(owner,query,vector,now,plan,visible) {
+  const at=plan.asOf ?? now
+  const cache=new Map()
+  function inspect(hit) {
+    const id=key(hit)
+    if (visible && !visible.has(id)) return
+    if (cache.has(id)) return cache.get(id)
+    const args=[owner,hit.id,hit.version]
+    let row=current.get(...args)
+    if (row && (!eligible(row,now) || row.known_from>at)) return
+    if (!row && plan.asOf!=null) row=previous.get(...args,at,at)
+    if (!row || row.valid_until!=null && row.valid_until<=at) return
+    const fields=(plan.cues.length || plan.fields.length) ? fieldQuery.all(...args) : []
+    const matches=cue=>fields.some(f=>f.slot===cue.slot && (cue.values.includes(f.value) || cue.values.includes(normalizeSlot(f.raw))))
+    if (!plan.fields.every(matches)) return
+    let pendingDate=false
+    if (plan.times.length) {
+      const dates=timeQuery.all(...args)
+      for (const window of plan.times) {
+        const known=dates.filter(t=>t.role===window.role && ['resolved','recurring'].includes(t.resolution))
+        if (!known.length) pendingDate=true
+        else if (!known.some(t=>overlaps(t,window))) return
+      }
+    }
+    const text=plan.cues.length ? normalizeSlot(row.body) : ''
+    const concepts=plan.cues.filter(c=>matches(c) || c.values.some(v=>text.includes(v)))
+    const item={id:hit.id,version:hit.version,pendingDate,coverage:plan.cues.length ? concepts.length/plan.cues.length : null,
+      strength:row.start_strength ? Math.min(1,strength(row,now)/100) : 0,ranks:{}}
+    if (cache.size>=512) cache.clear()
+    cache.set(id,item)
+    return item
+  }
+
+  const combined=new Map()
+  let totalWeight=0, truncated=false
+  function channel(name,weight,produce) {
+    const scores=new Map()
+    const cap=plan.list ? Infinity : 40
+    let floor=0
+    function offer(hit,value) {
+      if (!Number.isFinite(value) || value<=0) return
+      if (value<floor) return
+      const id=key(hit)
+      if (scores.has(id) && scores.get(id).value>=value) return
+      const item=inspect(hit)
+      if (!item) return
+      scores.set(id,{...item,value})
+      if (scores.size>cap*2) {
+        const ranked=[...scores.values()].sort(compare)
+        for (const extra of ranked.slice(cap)) scores.delete(key(extra))
+        if (!ranked[cap-1].pendingDate) floor=ranked[cap-1].value
+        truncated=true
+      }
+    }
+    produce(offer)
+    if (!scores.size) return
+    totalWeight+=weight
+    if (scores.size>cap) truncated=true
+    const ranked=[...scores.values()].sort(compare).slice(0,cap)
+    for (const [index,{value,...item}] of ranked.entries()) {
+      const id=key(item)
+      const row=combined.get(id) ?? {...item,fusion:0}
+      row.ranks[name]=index+1
+      row.fusion+=weight*21/(21+index)
+      combined.set(id,row)
+    }
+  }
+  channel('structured',1,offer=>{
+    const consider=hit=>{
+      const item=inspect(hit)
+      if (item) offer(hit,1+(item.coverage ?? 0))
+    }
+    for (const cue of [...plan.cues,...plan.fields]) {
+      const placeholders=cue.values.map(()=>'?').join(',')
+      const stmt=db.prepare('SELECT DISTINCT memory_id AS id,version FROM memory_slot WHERE owner=? AND slot=? AND normalized_value IN ('+placeholders+')')
+      for (const hit of stmt.iterate(owner,cue.slot,...cue.values)) consider(hit)
+      if (['speaker','place'].includes(cue.slot)) {
+        const names=db.prepare('SELECT DISTINCT memory_id AS id,version FROM memory_slot WHERE owner=? AND slot=? AND memory_normalize(raw_value) IN ('+placeholders+')')
+        for (const hit of names.iterate(owner,cue.slot,...cue.values)) consider(hit)
+      }
+    }
+    if (plan.times.length) {
+      const stmt=db.prepare('SELECT DISTINCT memory_id AS id,version FROM memory_time WHERE owner=? AND time_role=?')
+      for (const hit of stmt.iterate(owner,plan.times[0].role)) consider(hit)
+    }
+    if (plan.list && !plan.times.length && !plan.fields.length && !plan.cues.length)
+      for (const hit of db.prepare("SELECT id,version FROM memory WHERE owner=? AND state='active'").iterate(owner)) consider(hit)
+  })
+  channel('lexical',1,offer=>{
+    const words=terms([query,...plan.cues.flatMap(c=>c.values)].join(' '))
+    if (!words.length) return
+    const phrase=words.map(word=>'"'+word.replaceAll('"','""')+'"').join(' OR ')
+    function score(hit,tokens) {
+      const found=new Set(tokens)
+      offer(hit,words.filter(w=>found.has(w)).length)
+    }
+    for (const hit of lexQuery.iterate(phrase,owner)) score(hit,hit.words.split(' '))
+    if (plan.asOf!==null) {
+      const revisions=db.prepare('SELECT memory_id AS id,version,body FROM memory_revision WHERE owner=? AND known_from<=? AND known_until>?')
+      for (const hit of revisions.iterate(owner,at,at)) score(hit,terms(hit.body))
+    }
+  })
+  if (plan.reference) channel('reference',1,offer=>{
+    for (const hit of refQuery.iterate(owner,plan.reference)) offer(hit,1)
+  })
+  if (vector) channel('semantic',2,offer=>{
+    for (const hit of vectorQuery.iterate(owner,encoderVersion,dimension)) {
+      if (!visible || visible.has(key(hit))) offer(hit,cosine(vector,hit.vector))
+    }
+  })
+  const results=[...combined.values()].map(item=>{
+    item.fusion/=totalWeight
+    item.score=(0.6*item.fusion+0.35*item.coverage+0.05*item.strength)/(item.coverage===null ? 0.65 : 1)
+    return item
+  }).sort((a,b)=>Number(a.pendingDate)-Number(b.pendingDate) || b.score-a.score || a.id.localeCompare(b.id))
+  // The text and slot indexes commit with the observation. Embeddings are
+  // asynchronous, so even a functioning query encoder may be incomplete.
+  let unindexed=false
+  if (vector) {
+    for (const hit of missingVectors.iterate(owner,now,at,encoderVersion,dimension)) {
+      if (!visible || visible.has(key(hit))) { unindexed=true; break }
+    }
+    if (plan.asOf!==null) {
+      const revisions=db.prepare('SELECT memory_id AS id,version FROM memory_revision WHERE owner=? AND known_from<=? AND known_until>?')
+      for (const hit of revisions.iterate(owner,at,at)) {
+        if (!visible || visible.has(key(hit))) { unindexed=true; break }
+      }
+    }
+  }
+  return {results,truncated,unindexed}
+}
+
+parentPort.on('message',({id,args})=>{
   try {
     db.exec('BEGIN')
-    const result = method === 'vocabulary'
-      ? [...new Map(vocabulary.all(args[0],args[1],args[1]).filter(row=>!args[2] || args[2].has(keyOf(row)))
-        .map(({slot,raw_value,normalized_value})=>[JSON.stringify([slot,raw_value,normalized_value]),{slot,raw_value,normalized_value}])).values()]
-      : search(...args)
+    const result=search(...args)
     db.exec('COMMIT')
-    parentPort.postMessage({ id, result })
+    parentPort.postMessage({id,result})
   } catch (error) {
     if (db.isTransaction) db.exec('ROLLBACK')
-    parentPort.postMessage({ id, error: error.message })
+    parentPort.postMessage({id,error:error.message})
   }
 })

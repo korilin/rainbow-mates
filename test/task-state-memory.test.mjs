@@ -82,9 +82,9 @@ test('执行器状态在捕获事务写入、有原文证据，真实结果限�
     const truncated=JSON.stringify(full).slice(0,16000)
     assert.throws(()=>db.capture(owner,'truncated',[source('truncated','running',{body:truncated})],now),/完整状态字段/)
     const row=db.describe(db.recent(owner,now)[0],now,scope)
-    const forget=parseProposal(JSON.stringify({operations:[{op:'forget',targets:[{id:row.id,version:row.version}],
-      reason:'忘掉这次状态',sources:[]}]}),{sources:[],candidates:[row],now,organizing:true})
-    db.commit(owner,[],forget,now)
+    assert.throws(()=>parseProposal(JSON.stringify({operations:[{op:'forget',targets:[{id:row.id,version:row.version}],
+      reason:'忘掉这次状态',sources:[]}]}),{sources:[],candidates:[row],now,organizing:true}))
+    db.forget(owner,row.id,row.version,now)
     db.capture(owner,'replay',[source(row.sources[0].id,'queued')],now)
     assert.equal(db.get('SELECT body FROM source WHERE id=?',row.sources[0].id).body,null)
   } finally {mem.close()}

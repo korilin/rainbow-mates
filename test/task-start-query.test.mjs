@@ -5,8 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { RoleMemory } from '../partner-server/memory/service.mjs'
 import { parseProposal } from '../partner-server/memory/protocol.mjs'
-import { queryPlan } from '../partner-server/memory/query-plan.mjs'
-import { verifiedJudgment } from '../partner-server/memory/query-evidence.mjs'
+import { judgeEvidence } from '../partner-server/memory/query-evidence.mjs'
 
 test('本人按任务名称查询实际开工时间，只采信对应执行器的 running 时间戳', async t => {
   const dir = mkdtempSync(join(tmpdir(),'rainbow-start-query-'))
@@ -37,35 +36,22 @@ test('本人按任务名称查询实际开工时间，只采信对应执行器�
     if (kind === 'state') slots.push({slot:'status',value:'running',source:kind,quote:'running',derivation:'direct'})
     const op = {op:'add',targets:[],root:kind,sources:[kind],kind,eventIndex:0,eventQuote:body,body,factKey:kind,
       subject:'self',scope:'',cardinality:'multiple',evidence:'unverified',importance:7,complexity:1,reason:'保留记录',aliases:[],slots,
-      times:[{role:kind==='plan'?'target_time':'occurred_at',text:'12月1日',source:kind,quote:'12月1日',direction:'past',derivation:'direct'}]}
+      times:[{role:kind==='plan'?'target_time':'occurred_at',text:'12月1日',source:kind,quote:'12月1日',expr:{op:'absolute',date:'2026-12-01'},derivation:'direct'}]}
     db.commit(owner,sources,parseProposal(JSON.stringify({operations:[op]}),{sources,context:[],candidates:[],now:at,organizing:false}),at)
   }
-  // The MCP tool's default grant does no model refinement. It must still return a usable, source-bound answer.
-  const grant = await memory.toolFor(owner,{scope,queryAt:at+60_000,signal:AbortSignal.timeout(10_000)})
-  t.after(()=>grant.close())
-  const rpc = await fetch(grant.url,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'memory_search',arguments:{query}}})})
-  const data = JSON.parse((await rpc.json()).result.content[0].text)
-  assert.equal(data.answerIntent.expected,'occurred_at')
-  assert.deepEqual(data.memories.map(row=>row.sources[0].id).sort(),['running','second-attempt'])
-  assert.ok(data.uncertainty)
-  for (const row of data.memories) {
-    const proof = row.answerEvidence, root = row.sources[0]
-    assert.equal(proof.status,'supported')
-    assert.deepEqual(proof.conditions.map(s=>[s.field,s.value]),[['object',title],['status','running'],
-      ['condition',root.id==='running'?'attempt-one':'attempt-two']])
-    assert.deepEqual(proof.answers.map(a=>[a.role,a.startMs,a.endMs,a.sources[0].sourceId]),
-      [['occurred_at',root.at,root.at+1,root.id]])
-  }
-  async function search(q, opts = {}, who = owner) {
-    return (await memory.searchForTurn(who,q,{queryAt:at+60_000,refine:false,...opts})).results
-  }
-  const versioned = await search(title+'这项任务第2版何时开始执行？')
-  assert.deepEqual(versioned.map(row=>row.sources[0].id),['second-attempt'])
-  assert.deepEqual(await search('功能 A 这项任务什么时候开始执行的？'),[])
-  assert.deepEqual(await search(query,{allowRow:row=>row.sources.every(s=>['plan','result','state'].includes(s.id))}),[])
-  assert.deepEqual(await search(query,{},'another-role'),[])
-  assert.ok((await search(query,{scope:otherScope})).every(row=>row.answerEvidence.status!=='supported'))
-  const spoof = {...data.memories[0],answerEvidence:{...data.memories[0].answerEvidence,status:'unknown',answers:[]}}
-  assert.equal(verifiedJudgment({id:spoof.id,version:spoof.version,status:'supported',evidence:[]},spoof,queryPlan(query)),null)
+  const interpretation={want:'date',cues:[{slot:'object',values:[title]},{slot:'status',values:['running']}]}
+  const options={interpretation,queryAt:at+60_000,localOnly:true,resultBudget:100000}
+  const {results,plan}=await memory.searchForTurn(owner,query,options)
+  const row=results.find(r=>r.sources[0].id==='running')
+  assert.ok(row)
+  const occurrence=row.times.find(t=>t.role==='occurred_at')
+  assert.equal(occurrence.startMs,at)
+  assert.equal(occurrence.endMs,at+1)
+  const proof={id:row.id,version:row.version,status:'supported',evidence:[{sourceId:'running',quote:occurrence.rawText}]}
+  assert.equal(judgeEvidence([row],[proof],plan)[0].answerEvidence.status,'supported')
+  proof.evidence[0].sourceId='state'
+  assert.equal(judgeEvidence([row],[proof],plan)[0].answerEvidence.status,'unknown')
+  assert.deepEqual((await memory.searchForTurn('another-role',query,options)).results,[])
+  const other=await memory.searchForTurn(owner,query,{...options,allowRow:r=>r.sources.every(s=>s.id!=='running')})
+  assert.ok(!other.results.some(r=>r.id===row.id))
 })

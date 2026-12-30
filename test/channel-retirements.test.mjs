@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createPartnerServer} from '../partner-server/server.mjs'
 import {recordedScene,recordedDelivery} from '../shared/channel-delivery.mjs'
-import {planning,drafting,modelPlan,optionsReply} from '../test-support/brain-model.mjs'
+import {planning,drafting,modelPlan,expressionReply,modelReply,reviewing,understanding} from '../test-support/brain-model.mjs'
 
 const start=Date.parse('2026-12-04T10:00:00+08:00'), admin='retirement-admin'
 const config=(spaceId,extra={})=>({spaceId,clientId:'desktop',visibility:'group',members:['fish'],humanIds:['user'],
@@ -24,14 +24,11 @@ async function fixture(t,respond,{memory=false}={}) {
       ...(memory?{modelDirectory:join(directory,'models')}:{createMemory:null}),
       locate:()=>'/fixture',readCatalog:async()=>({models:[{id:'fixture',efforts:[]}]}),run:async options=>{
         const {prompt}=options
+        if (reviewing(prompt) || understanding(prompt)) return modelReply(prompt,{})
         if (planning(prompt) || drafting(prompt)) {
-          const {event}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"members":')))
+          const event=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"members":'))).event ?? {kind:'heartbeat'}
           return await respond({event,draft:drafting(prompt),...options}) ??
-            (drafting(prompt)?optionsReply([]):modelPlan(prompt,'listen'))
-        }
-        if (prompt.startsWith('核对定时提醒的公开答复。')) {
-          const {candidates}=JSON.parse(prompt.split('\n').at(-1))
-          return {text:JSON.stringify({reviews:candidates.map(c=>({index:c.index,quote:c.text,act:'accept'}))})}
+            modelPlan(prompt,'listen')
         }
         if (prompt.includes('在本任务会话执行已授权工作')) return respond({task:true,...options})
         return {text:'{"operations":[]}'}
@@ -68,9 +65,9 @@ test('删除关闭 WS 与在途公开判断；旧现场仅补原观察，重投�
     if (draft) {
       drafts++
       await gate.promise
-      return optionsReply([{kind:'ask',audience:'user',text:'我先整理哪一部分？'}])
+      return expressionReply({text:'我先整理哪一部分？'})
     }
-    return modelPlan(prompt,'ask')
+    return modelPlan(prompt,'ask',{intent:{audience:'user'}})
   },{memory:true})
   t.after(()=>gate.resolve())
   const room=config('old'), binding=await w.bind(room), other=await w.bind(config('old',{clientId:'plugin'}))
@@ -130,8 +127,8 @@ test('任一子会话存在已授权工作时整组保留，完工后可删且�
   let executing=false
   const w=await fixture(t,async({event,prompt,draft,task})=>{
     if (task) {executing=true;await gate.promise;return {text:'公开曲目清单完成。'}}
-    if (event.text==='整理排练曲目。') return draft ? optionsReply([{kind:'work',action:{kind:'start',title:'排练曲目',
-      instructions:'整理排练用的曲目清单。',access:'read'}}]) : modelPlan(prompt,'work')
+    if (event.text==='整理排练曲目。') return draft ? expressionReply({action:{kind:'start',title:'排练曲目',
+      instructions:'整理排练用的曲目清单。',access:'read'}}) : modelPlan(prompt,'work')
   })
   t.after(()=>gate.resolve())
   const main=await w.bind(config('main')),child=await w.bind(config('child'))
@@ -153,15 +150,16 @@ test('任一子会话存在已授权工作时整组保留，完工后可删且�
   await w.api('/v2/outputs',null,410,main.credential)
 })
 
-test('承诺到期拟稿中删除原群，定时旧稿撤销且行动没有被登记为已送达',async t=>{
+test('个人目标到期拟稿中删除原群，旧稿撤销且行动没有被登记为已送达',async t=>{
   const gate=Promise.withResolvers()
   let awake=false
   const w=await fixture(t,async({event,prompt,draft})=>{
     if (event.text==='请你今天上海时间 10:01 在这个群提醒我练节拍。')
-      return draft ? optionsReply([{kind:'speak',audience:'user',text:'好，到点我在这里提醒你练节拍。'}]) : modelPlan(prompt,'speak')
+      return modelReply(prompt,{kind:'speak',text:'好，到点我在这里提醒你练节拍。',updates:{
+        goals:[{key:'beat',kind:'commitment',status:'open',text:'练节拍',dueAt:start+60000,followUpText:'询问节拍进展'}]}})
     if (event.kind==='heartbeat' && event.spaceName!=='独处') {
-      if (draft) {awake=true;await gate.promise;return optionsReply([{kind:'ask',audience:'user',text:'节拍练习进行得怎么样？'}])}
-      return modelPlan(prompt,'ask')
+      if (draft) {awake=true;await gate.promise;return expressionReply({text:'节拍练习进行得怎么样？'})}
+      return modelPlan(prompt,'ask',{intent:{audience:'user'}})
     }
   })
   t.after(()=>gate.resolve())
@@ -179,18 +177,19 @@ test('承诺到期拟稿中删除原群，定时旧稿撤销且行动没有被�
   await until(()=>!w.server.channels.life.active.has('fish'))
   assert.equal(w.core.one('SELECT result FROM life_wake WHERE id=?',wake.id).result,'cancelled')
   assert.equal(w.core.one('SELECT count(*) n FROM brain_publication WHERE choice_id=?',wake.id).n,0)
-  assert.equal(w.core.one('SELECT status FROM action WHERE id=?',action.id).status,'cancelled')
+  assert.equal(w.core.one('SELECT status FROM action WHERE id=?',action.id).status,'pending')
   await w.restart()
   assert.equal(w.server.channels.life.channelObservation('fish',undefined),null)
   assert.equal(w.core.one("SELECT count(*) n FROM channel_message WHERE json_extract(envelope,'$.origin')='role'").n,1)
-  assert.equal(w.core.one("SELECT count(*) n FROM life_wake WHERE action_id=? AND state='waiting'",action.id).n,0)
+  assert.equal(w.core.one("SELECT count(*) n FROM life_wake WHERE id=? AND state='waiting'",wake.id).n,0)
 })
 
 test('删除已明确约定提醒的群只取消该群的提醒，保留其它房间的提醒及一般个人目标，重启不会重发',async t=>{
   const request='请你今天上海时间 10:01 在这个群提醒我复盘。'
   const w=await fixture(t,async({event,prompt,draft})=>{
-    if (event.text===request) return draft ? optionsReply([{kind:'speak',audience:'user',text:'好，到点我在这个群提醒你复盘。'}]) : modelPlan(prompt,'speak')
-    if (event.text==='我在练节拍。') return draft ? optionsReply([]) : modelPlan(prompt,'listen',{
+    if (event.text===request) return modelReply(prompt,{kind:'speak',audience:'user',text:'好，到点我在这个群提醒你复盘。',updates:{
+      intent:{purpose:'acceptReminder',appointment:{task:'复盘',timeText:'10:01',expr:{op:'offset',days:0,clock:'10:01'}}}}})
+    if (event.text==='我在练节拍。') return modelPlan(prompt,'listen',{
       goals:[{key:'rhythm',kind:'interest',status:'open',text:'思考节拍',followUpText:'自己整理节拍练习',
         dueAt:start+20*60_000,expiresAt:start+40*60_000}]})
   })

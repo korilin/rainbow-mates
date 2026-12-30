@@ -853,7 +853,7 @@ export class Channels {
     const referencesAllowed=canAct && live.cwd===cfg.cwd && live.members.every(id=>cfg.members.includes(id)) &&
       live.humanIds.every(id=>msg.humanIds.includes(id))
     const prompt=[
-      live.template,chatActionInstructions,'收到的原文保留发言时的称呼和引用；当前可送达的对象见备选名单。',
+      live.template,chatActionInstructions,'收到的原文保留发言时的称呼和引用；当前可送达的对象见 availableAudiences。',
       encode({tasks,selected:tasks.some(t=>t.id===msg.taskId)?msg.taskId:undefined,
         references:referencesAllowed ? msg.references : []})
     ].join('\n')

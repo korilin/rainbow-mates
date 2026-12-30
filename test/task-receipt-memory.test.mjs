@@ -6,8 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createPartnerServer } from '../partner-server/server.mjs'
-import { drafting, modelPlan, optionsReply, planning } from '../test-support/brain-model.mjs'
-import { parseProposal } from '../partner-server/memory/protocol.mjs'
+import { drafting, modelPlan, planning, understanding, reviewing, expressionReply, json, line } from '../test-support/brain-model.mjs'
 import { MemoryDatabase } from '../partner-server/memory/database.mjs'
 import { canonicalDelivery, receiptText } from '../partner-server/task-receipt.mjs'
 
@@ -18,26 +17,38 @@ test('the delivered attempt has a safe, attributed cross-client acceptance recei
   const work='请整理月报。', title='月报整理', question='月报整理验收了吗？'
   const seen=[], apiKey='unit-review', revise='请把同一份月报加一章。'
   let taskId
-  async function run({prompt,memoryUrl,onDelivered}) {
+  async function run({prompt,onDelivered}) {
     if (prompt.includes('在本任务会话执行已授权工作')) {
       onDelivered('task-session')
       return {text:'月报交付。\n<rainbow-memory>\n'+JSON.stringify({checkpoint:{next:secret,artifacts:['/home/private/file']}})+'\n</rainbow-memory>',sessionId:'task-session'}
     }
     if (prompt.includes('的独立记忆作业，角色设定')) return {text:'{"operations":[]}'}
+    if (reviewing(prompt)) return json({valid:true})
+    if (understanding(prompt)) {
+      const {event}=line(prompt,'event')
+      return json({questions:event.text===question ? [{query:question,interpretation:{
+        want:'outcome',cues:[{slot:'object',values:[title]}]}}] : []})
+    }
     if (!drafting(prompt) && !planning(prompt)) return {text:'{}'}
-    const {event}=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"members":')))
-    if (planning(prompt)) return modelPlan(prompt,[work,revise].includes(event.text)?'work':event.text===question?'speak':'listen')
-    if (event.text===work) return optionsReply([{kind:'work',audience:'group',topic:title,
-      action:{kind:'start',access:'read',title,instructions:'整理本月月报'}}])
-    if (event.text===revise) return optionsReply([{kind:'work',audience:'group',topic:title,
-      action:{kind:'update',taskId,version:1,instructions:'月报增加下一阶段一章'}}])
-    if (event.text!==question) return optionsReply([])
-    const rpc=await (await fetch(memoryUrl,{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'memory_search',arguments:{query:question}}})})).json()
-    const memories=JSON.parse(rpc.result.content[0].text).memories
-    const guide=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"self":'))).recall.memories
-    seen.push({actor:event.actorId,memories,guide,prompt})
-    return optionsReply([{kind:'speak',audience:event.actorId,factId:'answer'}])
+    const {event}=line(prompt,'members')
+    if (planning(prompt)) {
+      if (event.text===revise) return modelPlan(prompt,'work',{intent:{operation:'update',taskId,version:1}})
+      if (event.text!==question) return modelPlan(prompt,event.text===work?'work':'listen')
+      const {recall}=line(prompt,'self')
+      const judgments=recall[0].results.filter(row=>row.delivery).map(({id,version,claim})=>({
+        id,version,status:'supported',evidence:[{sourceId:claim.sourceId,quote:claim.quote}]
+      }))
+      return modelPlan(prompt,'speak',{intent:{purpose:'answer',audience:event.actorId},reviews:[{index:0,judgments}]})
+    }
+    if (event.text===work) return expressionReply({topic:title,
+      action:{kind:'start',access:'read',title,instructions:'整理本月月报'}})
+    if (event.text===revise) return expressionReply({topic:title,
+      action:{kind:'update',taskId,version:1,instructions:'月报增加下一阶段一章'}})
+    const {cards,facts}=line(prompt,'self')
+    seen.push({prompt,cards,facts})
+    const selected=facts.findIndex(f=>f.value==='收件人已退回')
+    const index=selected<0 ? 0 : selected
+    return expressionReply(facts.length ? {text:'{{'+index+'}}',used:[facts[index].id]} : {text:'没有可确认的验收信息'})
   }
   const {http,service}=createPartnerServer({apiKey,serviceOptions:{dataDirectory:root,modelDirectory:join(root,'missing-model'),
     locate:()=>'/test/runtime',readCatalog:async()=>({models:[{id:'fixture',label:'fixture',efforts:[]}]}),run}})
@@ -80,41 +91,28 @@ test('the delivered attempt has a safe, attributed cross-client acceptance recei
     const pet=await bind('pet','direct-'+actor,actor,[actor],true)
     await api('/v2/messages',{id:'ask',text:question},pet)
     const answer=await wait(pet,o=>o.actorId==='fish' && o.replyToId==='ask')
-    assert.equal(answer.text,actor===carol?'我还没有足以确认这次验收状态的记录。':'「月报整理」第1版、第1次执行尝试的交付，收件人已验收通过。')
-    const {memories,guide,prompt}=seen.at(-1)
-    assert.ok(!prompt.includes(secret) && !JSON.stringify(memories).includes('/home/private'))
-    for(const rows of [memories,guide]){
-      if(actor===carol) {assert.ok(!rows.some(r=>r.delivery));continue}
-      const relevant=rows.filter(r=>r.delivery)
-      assert.equal(relevant.length,1)
-      const r=relevant[0]
-      assert.equal(r.delivery.taskId,task.id)
-      assert.equal(r.delivery.attemptId,task.delivery.attemptId)
-      assert.equal(r.delivery.origin,'recipient_review')
-      assert.equal(r.delivery.version,1)
-      assert.equal(r.delivery.reviewer,alice)
-      assert.equal(r.claim.receiptStatus,'success')
-      assert.equal(r.answerEvidence.answers.find(a=>a.field==='acceptance').value,'accepted')
-    }
+    assert.equal(answer.text,actor===carol?'没有可确认的验收信息':'收件人已验收通过')
+    const {cards,prompt}=seen.at(-1)
+    assert.ok(!prompt.includes(secret) && !prompt.includes('/home/private'))
+    assert.equal(cards.length,actor===carol?0:1)
+    if (cards.length) assert.equal(cards[0].basis,'verified_receipt')
   }
   await api('/v2/messages',{id:'group-query',text:question},expanded)
-  assert.equal((await wait(expanded,o=>o.actorId==='fish' && o.replyToId==='group-query')).text,'我还没有足以确认这次验收状态的记录。')
+  assert.equal((await wait(expanded,o=>o.actorId==='fish' && o.replyToId==='group-query')).text,'没有可确认的验收信息')
   const revisedRoom=await bind('rainbow','original',alice,[alice])
   await api('/v2/messages',{id:'revise',text:revise,taskId},revisedRoom)
   const revised=await wait(revisedRoom,o=>o.task?.version===2 && o.task?.delivery?.verification==='unverified')
   await api('/v2/tasks/review',{taskId,version:2,attemptId:revised.task.delivery.attemptId,verdict:'rejected'},revisedRoom)
-  for (const [actor,state,version] of [[alice,'rejected',2],[bob,'accepted',1]]) {
+  for (const [actor,state] of [[alice,'rejected'],[bob,'accepted']]) {
     const pet=await bind('pet','direct-'+actor,actor,[actor],true)
     await api('/v2/messages',{id:'after-revision',text:question},pet)
     const answer=await wait(pet,o=>o.actorId==='fish' && o.replyToId==='after-revision')
-    const matches=seen.at(-1).memories.filter(r=>r.delivery)
-    assert.deepEqual(matches.map(r=>[r.delivery.state,r.delivery.version]),[[state,version]])
-    const receipt=matches[0].delivery
-    assert.equal(answer.text,'「月报整理」第'+version+'版、第'+receipt.attemptNumber+'次执行尝试的交付，'+(state==='rejected'?'收件人已退回。':'收件人已验收通过。'))
-    assert.equal(matches[0].claim.receiptStatus,state==='rejected'?'failure':'success')
+    assert.equal(answer.text,state==='rejected'?'收件人已退回':'收件人已验收通过')
+    if (actor===bob) assert.ok(!seen.at(-1).prompt.includes('收件人已退回'))
   }
-  const receipts=(await service.memory.searchForTurn(service.owner('fish'),'月报整理完成了吗？',{refine:false})).results.filter(r=>r.delivery)
-  assert.ok(receipts.length>0 && receipts.every(r=>r.answerEvidence.status!=='supported'))
+  const receipts=service.profile('fish').memories.filter(r=>r.delivery)
+  assert.deepEqual(receipts.map(r=>[r.delivery.version,r.delivery.state,r.claim.receiptStatus]).sort(),
+    [[1,'accepted','success'],[2,'rejected','failure']])
 })
 
 test('receipt projection constructs text only from typed public fields',()=>{
@@ -148,9 +146,7 @@ test('a delayed submission cannot replace a recorded verdict and the delivery le
   assert.equal(resolved.delivery.state,'rejected')
   assert.equal(resolved.claim.receiptStatus,'failure')
   assert.deepEqual(resolved.sources.map(s=>s.id),['rejected'])
-  const forget=parseProposal(JSON.stringify({operations:[{op:'forget',targets:[{id:resolved.id,version:resolved.version}],
-    reason:'明确忘掉这段交付记忆',sources:[]}]}),{sources:[],candidates:[resolved],now:later,organizing:true})
-  db.commit(owner,[],forget,later)
+  db.forget(owner,resolved.id,resolved.version,later)
   const old=canonicalDelivery({...common,state:'unverified',at:500})
   db.capture(owner,'replayed',[{id:'replayed',ref:'replayed',kind:'delivery',speaker:'system',delivery:old,
     body:receiptText(old),at:500,timezone:'Asia/Shanghai'}],later+100)

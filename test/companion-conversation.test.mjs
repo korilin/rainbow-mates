@@ -1,4 +1,4 @@
-import { drafting, modelPlan, modelReply, optionsReply, planning } from '../test-support/brain-model.mjs'
+import { drafting, modelPlan, modelReply, expressionReply, reviewing, understanding, line, json, planning } from '../test-support/brain-model.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -248,11 +248,7 @@ test('a heartbeat in a role-only group forms a commitment with private evidence 
   const start=Date.parse('2026-12-04T12:00:00+08:00')
   let now=start,first=true
   const {channels}=await setup(t,async opt=>{
-    if (!planning(opt.prompt)) {
-      const targets=JSON.parse(opt.prompt.split('\n').find(l=>l.startsWith('{"self":'))).availableReplyTargets
-      return optionsReply(opt.type!=='deepseek'?[]:[{kind:'ask',audience:'codex',text:'龙娘，乐谱的指法你试过了吗？',
-        replyToId:targets.find(m=>m.text==='我正在练谱子。')?.id}])
-    }
+    if (!planning(opt.prompt)) return modelReply(opt.prompt,{kind:'ask',text:'龙娘，乐谱的指法你试过了吗？'})
     const event=JSON.parse(opt.prompt.split('\n').find(l=>l.startsWith('{"members":'))).event
     if (event.kind!=='heartbeat' || opt.type!=='deepseek') return modelReply(opt.prompt,{kind:'listen'})
     if (first) {
@@ -260,7 +256,8 @@ test('a heartbeat in a role-only group forms a commitment with private evidence 
       return modelPlan(opt.prompt,'reflect',{goals:[{key:'score',kind:'commitment',text:'回来问龙娘谱子的进度',status:'open',
         dueAt:now+120000,expiresAt:now+3600000,followUpText:'过时的旧稿'}]})
     }
-    return modelPlan(opt.prompt,'ask')
+    const targets=line(opt.prompt,'self').replyTargets
+    return modelPlan(opt.prompt,'ask',{intent:{audience:'codex',replyToId:targets.find(m=>m.text==='我正在练谱子。').id}})
   },{clock:()=>now})
   channels.core.updateIdentity('deepseek',{routineEnabled:true})
   channels.life.pump()
@@ -289,16 +286,17 @@ test('a private goal drives inner recall but cannot become the query shown to an
   const subject='我们在讨论班级合唱。'
   const requests=[],writerInputs=[]
   const {channels,service}=await setup(t,async ({prompt})=>{
-    if (!planning(prompt) && !drafting(prompt)) return {text:'{"operations":[]}'}
-    const {event}=JSON.parse(prompt.split('\n').find(l=>l.startsWith('{"members":')))
-    if (event.kind==='heartbeat' && drafting(prompt)) {
+    if (reviewing(prompt)) return json({valid:true})
+    if (understanding(prompt)) return json({questions:prompt.includes(marker)?[{query:marker,interpretation:{}}]:[]})
+    if (drafting(prompt)) {
       writerInputs.push(prompt)
-      const {recall}=JSON.parse(prompt.split('\n').find(l=>l.startsWith('{"self":')))
-      return optionsReply([{kind:'speak',audience:'group',text:recall.query}])
+      return expressionReply({text:line(prompt,'self').workingMemory.at(-1).text})
     }
+    if (!planning(prompt)) return json({operations:[]})
+    const {event}=line(prompt,'members')
     if (event.kind==='heartbeat') return modelPlan(prompt,'speak')
     const updates=event.text===marker ? {goals:[{key:'secret-promise',kind:'goal',text:marker,status:'open'}]} : {}
-    return planning(prompt) ? modelPlan(prompt,'listen',updates) : optionsReply([])
+    return modelPlan(prompt,'listen',updates)
   },{createMemory:undefined,modelDirectory:join(tmpdir(),'rainbow-test-absent-model')})
   const original=service.memory.searchForTurn.bind(service.memory)
   service.memory.searchForTurn=(owner,query,options)=>{
@@ -320,7 +318,7 @@ test('a private goal drives inner recall but cannot become the query shown to an
     timeZone:'Asia/Shanghai',canPublish:true,canWork:false,reason:'自主检查'})
   assert.equal(result.text,subject)
   assert.ok(requests.some(r=>!r.public && r.query.includes(marker)))
-  assert.ok(requests.some(r=>r.public && r.query===subject))
+  assert.ok(requests.every(r=>!r.public))
   assert.ok(requests.every(r=>!r.public || !r.query.includes(marker)))
   assert.equal(writerInputs.length,1)
   assert.ok(!writerInputs[0].includes(marker))
@@ -329,9 +327,9 @@ test('a private goal drives inner recall but cannot become the query shown to an
 test('the first message in an empty room can originate from its membership authorization',async t=>{
   let now=new Date(2026,11,4,12).getTime()
   const {channels}=await setup(t,async opt=>{
-    if (!planning(opt.prompt)) return optionsReply(opt.type!=='deepseek'?[]:[{kind:'ask',audience:'codex',text:'龙娘，要一起聊聊编曲吗？'}])
+    if (!planning(opt.prompt)) return modelReply(opt.prompt,{kind:'ask',text:'龙娘，要一起聊聊编曲吗？'})
     const event=JSON.parse(opt.prompt.split('\n').find(l=>l.startsWith('{"members":'))).event
-    return event.kind==='heartbeat' && opt.type==='deepseek'?modelPlan(opt.prompt,'ask'):modelPlan(opt.prompt,'listen')
+    return event.kind==='heartbeat' && opt.type==='deepseek'?modelPlan(opt.prompt,'ask',{intent:{audience:'codex'}}):modelPlan(opt.prompt,'listen')
   },{clock:()=>now})
   channels.core.updateIdentity('deepseek',{routineEnabled:true})
   const bind=channels.binding({clientId:'stage',spaceId:'blank',visibility:'group',members:['codex','deepseek'],

@@ -1,3 +1,5 @@
+> 历史设计，记录第 4 版之前的机制。当前实现请见[角色运行说明](./companion-runtime.md)。
+
 # Partner Server 角色本体设计
 
 ![从经历、行动到下一次选择](./partner-brain-architecture.png)

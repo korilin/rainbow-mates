@@ -14,8 +14,7 @@ import { RoleMemory } from './memory/service.mjs'
 import { CompanionCore } from './companion/core.mjs'
 import { chatActionInstructions } from './chat-action.mjs'
 import { CognitiveBrain } from './companion/brain.mjs'
-import { publicSelf } from './companion/public-options.mjs'
-import { planQuestions, recallBudget, recallGuide } from './companion/question-recall.mjs'
+import { publicSelf } from './companion/public-experience.mjs'
 import { Deliberation, permittedRecall } from './companion/deliberation.mjs'
 
 const rolesOnFirstRun = [
@@ -97,11 +96,10 @@ export class PartnerService {
     this.brain = new CognitiveBrain(this.companion)
     this.deliberation = new Deliberation(this)
     try {
-      this.memory = createMemory?.({ filename: join(data, 'experience.sqlite'), modelDirectory:remote ? null : modelDirectory, clock,
+      this.memory = createMemory?.({ filename: join(data, 'social.sqlite'), sharedDb: this.companion.db, modelDirectory:remote ? null : modelDirectory, clock,
         ...(remote && {encoder:new RemoteEncoder(remote)}) })
       this.memory?.configure({
         publishedRecall: witness => this.brain.publishedRecall(witness.sourceId,witness.speakerId,witness.body),
-        beforeTick: () => this.deliverMemory(),
         ...(remote && {waitingWorker: owner => this.waitingWorker(JSON.parse(owner)[0])}),
         actors: () => this.memory.database.all('SELECT owner FROM owner_state').map(row => row.owner),
         resolveRole: async owner => {
@@ -117,7 +115,7 @@ export class PartnerService {
         },
       })
       void this.memory?.start()
-      this.deliverMemory()
+      this.companion.onObservation = (role,event) => this.recordObservation(role,event)
     } catch (error) {
       this.memory?.close()
       this.companion.close()
@@ -169,32 +167,22 @@ export class PartnerService {
     if (!Array.isArray(receivedIds)) throw new PartnerError('缺少实际收件角色。')
     const author = event.observerIds.includes(event.actorId) ? [event.actorId] : []
     const observed = this.companion.observe(event, [...new Set([...receivedIds, ...author])])
-    if (event.kind === 'outcome' && event.outcome) {
-      for (const roleId of receivedIds) this.brain.learnOutcome(roleId, this.companion.eventFor(roleId,event.id))
-    }
-    this.deliverMemory(event.id)
     return { accepted: true, duplicate: observed.duplicate }
   }
 
-  deliverMemory(eventId) {
-    if (!this.memory) return
-    for (const {role, event} of this.companion.undeliveredMemory(eventId)) {
-      if (event.kind === 'heartbeat' || event.kind === 'channel_binding') {
-        this.companion.acknowledgeMemory(role,event.id)
-        continue
-      }
-      if (event.kind==='outcome' && event.outcome) this.brain.learnOutcome(role,event)
-      const id = 'message:' + event.id
-      const isRole = event.membersAtSend?.some(p=>p.id===event.actorId && p.kind==='role')
-      const systemRecord = event.kind === 'outcome' || event.kind === 'task_state'
-      const sourceKind = event.kind==='task_receipt' ? 'delivery' : event.outcome?.attestation==='recipient_review' ? 'task_state' : systemRecord ? event.outcome?.domain || (event.kind === 'outcome' ? 'tool_activity' : 'task_state') : isRole ? 'role' : 'user'
-      const source = { id, ref: id, kind: sourceKind, receiptStatus: event.outcome?.status, ...(event.receipt && {delivery:event.receipt}),
-        speaker: event.actorId, speakerName: event.actorName, body: event.text, scope: systemRecord ? event.spaceId : '',
-        spaceId: event.spaceId, spaceName: event.spaceName, at: event.at, timezone: event.timeZone,scene:observedScene(event),
-        replyTo: event.replyToId ? 'message:' + event.replyToId : undefined }
-      if (!this.memory.capture(this.owner(role), event.id, [source])) continue
-      this.companion.acknowledgeMemory(role, event.id)
-    }
+  recordObservation(role,event) {
+    if (event.kind==='outcome' && event.outcome) this.brain.learnOutcome(role,event)
+    if (!this.memory || ['heartbeat','channel_binding'].includes(event.kind)) return
+    const id = 'message:' + event.id
+    const isRole = event.membersAtSend?.some(p=>p.id===event.actorId && p.kind==='role')
+    const systemRecord = event.kind === 'outcome' || event.kind === 'task_state'
+    const sourceKind = event.kind==='task_receipt' ? 'delivery' : event.outcome?.attestation==='recipient_review' ? 'task_state' : systemRecord ? event.outcome?.domain || (event.kind === 'outcome' ? 'tool_activity' : 'task_state') : isRole ? 'role' : 'user'
+    const source = { id, ref: id, kind: sourceKind, receiptStatus: event.outcome?.status, ...(event.receipt && {delivery:event.receipt}),
+      speaker: event.actorId, speakerName: event.actorName, body: event.text, scope: systemRecord ? event.spaceId : '',
+      spaceId: event.spaceId, spaceName: event.spaceName, at: event.at, timezone: event.timeZone,scene:observedScene(event),
+      replyTo: event.replyToId ? 'message:' + event.replyToId : undefined }
+    if (!this.memory.capture(this.owner(role), event.id, [source]))
+      throw new PartnerError('个人经历写入失败，已撤销本次收件。',503)
   }
 
   turnScene(roleId, requested) {
@@ -476,11 +464,6 @@ export class PartnerService {
         allowQuotedSource:sourceId=>sourceId.startsWith('message:') && this.companion.canQuote(role.id,sourceId.slice(8),publicScene),
         ...(event.kind==='message' && {beforeSourceId:'message:'+event.id}),
         ...(event.replyToId && {replySourceId:'message:'+event.replyToId})}
-      const queries=await planQuestions(event.text,this.memory?.queryModel &&
-        ((instruction,data)=>this.memory.queryModel(owner,instruction,data,signal)))
-      lookup.observedQuestions=queries
-      lookup.observedText=event.text
-      lookup.turnQuestions=new Set(queries.map(q=>q.query))
       const sent = new Map()
       let nativeId, effectiveSessionId
       const memories = []
@@ -492,14 +475,12 @@ export class PartnerService {
       if (this.memory) {
         const allowRow = row => permittedRecall(this.companion,role.id,publicScene,row)
         try {
-          const recalls = []
-          for (const question of queries) {
-            const recalled = await this.memory.searchForTurn(owner,question.query,{...lookup,question,allowRow,resultBudget:recallBudget(queries.length)})
-            for (const item of recalled.results) sent.set(item.id,item.version)
-            recalls.push({...recalled,query:question.query,question})
-          }
-          if (recalls.some(group=>group.results.length || group.uncertainty || group.calendarAnswer || group.quotedSource))
-            memories.push('本轮个人回忆。请保留计划、实际结果和转述的区别。清单可用相同的 query 和 after=nextCursor 续读。\n' + JSON.stringify(recallGuide(recalls)))
+          const page = await this.memory.searchForTurn(owner,event.text,{...lookup,allowRow,resultBudget:12000})
+          const results = page.results.filter(allowRow)
+          for (const item of results) sent.set(item.id,item.version)
+          if (results.length || page.incomplete)
+            memories.push('本轮可披露的回忆。区分计划、转述与独立结果，检索不足时不可断言。\n' +
+              JSON.stringify({results,incomplete:page.incomplete,nextCursor:page.nextCursor}))
           this.memory.recover('retrieval')
         } catch (error) {
           signal.throwIfAborted()
@@ -590,11 +571,12 @@ export class PartnerService {
       text:wake.goal?.text || wake.reason || '到了重新看看自己的关注点、承诺和近期经历的时间。'}
     if (!this.companion.eventFor(role.id,wake.id)) this.observe(evt,[role.id])
     const scene=this.companion.sceneFor(role.id,wake.id)
-    const prior=this.deliberation.committed(role.id,wake.id,Boolean(receipt))
+    const prior=this.deliberation.committed(role.id,wake.id)
     if(prior) return prior
     const event=this.companion.eventFor(role.id,wake.id)
-    if (receipt?.draft) return this.deliberation.apply(role,event,scene,receipt.draft,receipt,wake)
-    const runtime=await this.runtime(role)
+    if (receipt?.draft) return this.deliberation.apply(role,event,scene,receipt.draft,receipt)
+    const runtime=wake.reminder && wake.canReply && this.companion.mayDiscloseEvent(role.id,wake.sourceId,receipt?.scene ?? scene)
+      ? {model:role.model,modelName:role.model,effort:role.effort} : await this.runtime(role)
     const signal=wake.signal || AbortSignal.timeout(180000)
     return this.inference.scope({event:event.id,wake:true},()=>this.deliberation.run(role,event,{scene,runtime,signal,cwd:this.defaultDirectory,wake,receipt,
       channelRules:[wake.channelRules,'这次由你自己发起。可以独处反思、延后、调整个人任务，或在适合时向当前对话者开口。',

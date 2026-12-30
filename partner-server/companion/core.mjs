@@ -1,9 +1,11 @@
+import { nextReminder } from './reminder.mjs'
+import { readMind, setupAppraisal } from './appraisal.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { chmodSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { canonicalEvent, clamp, decisionInstructions, defaults, ids, limitOf, patchIdentity, problem, sceneOf, timeValue, token } from './protocol.mjs'
+import { canonicalEvent, decisionInstructions, defaults, ids, limitOf, patchIdentity, problem, sceneOf, timeValue, token } from './protocol.mjs'
 
-import { mayExpress, setupSocial, socialInstructions, updateRelationship, updateSelfStory } from './social.mjs'
+import { mayExpress, relationshipView, setupSocial, socialInstructions, updateRelationship, updateSelfStory } from './social.mjs'
 
 export { hideCompanionDraft } from './protocol.mjs'
 const hour = 3600000
@@ -18,8 +20,6 @@ function distinctUpdates(input,max,fields) {
   return rows.values()
 }
 const pick = (v,max=600) => typeof v==='string' ? v.trim().slice(0,max) : ''
-const number = (v,lo,hi,otherwise=0) => Number.isFinite(v) ? clamp(v,lo,hi) : otherwise
-const rounded = v => Math.round(v*1000)/1000
 const eventFrom = row => row ? JSON.parse(row.payload) : null
 const audience = e => e.visibility === 'direct' ? e.actorId : 'group'
 
@@ -43,8 +43,14 @@ export class CompanionCore {
   constructor({filename,clock=Date.now}) {
     this.clock=clock
     this.db=new DatabaseSync(filename)
+    const version=this.db.prepare('PRAGMA user_version').get().user_version
+    if (version!==4 && (version!==0 || this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())) {
+      this.db.close()
+      throw problem('角色库版本不匹配。请使用空白数据目录启动第 4 版服务，不可直接打开旧库。',409)
+    }
     if (filename!==':memory:') chmodSync(filename,0o600)
     this.db.exec(`
+      PRAGMA user_version=4;
       PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
@@ -56,16 +62,14 @@ export class CompanionCore {
       CREATE TABLE IF NOT EXISTS observation(seq INTEGER PRIMARY KEY,role TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),
         UNIQUE(role,event_id));
       CREATE TABLE IF NOT EXISTS decision(role TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),participation TEXT NOT NULL,
-        audience TEXT NOT NULL,reason TEXT NOT NULL,valence REAL NOT NULL,arousal REAL NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(role,event_id));
-      CREATE INDEX IF NOT EXISTS decision_affect ON decision(role,at DESC);
+        audience TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(role,event_id));
+      CREATE INDEX IF NOT EXISTS decision_time ON decision(role,at DESC);
       CREATE TABLE IF NOT EXISTS entry(seq INTEGER PRIMARY KEY,role TEXT NOT NULL,type TEXT NOT NULL,key TEXT NOT NULL,
         subject TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),at INTEGER NOT NULL,
         body TEXT NOT NULL,sources TEXT NOT NULL,UNIQUE(role,type,key,subject,event_id));
       CREATE INDEX IF NOT EXISTS entry_role ON entry(role,type,at DESC,seq DESC);
       CREATE INDEX IF NOT EXISTS entry_key ON entry(role,type,key,subject,at DESC,seq DESC);
       CREATE TABLE IF NOT EXISTS reminder_retirement(goal_entry INTEGER PRIMARY KEY REFERENCES entry(seq),at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS memory_delivery(role TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),
-        PRIMARY KEY(role,event_id));
       CREATE TABLE IF NOT EXISTS turn_result(role TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),
         body TEXT NOT NULL,PRIMARY KEY(role,event_id));
       CREATE TABLE IF NOT EXISTS action(id TEXT PRIMARY KEY,role TEXT NOT NULL,space_id TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),
@@ -75,6 +79,7 @@ export class CompanionCore {
       CREATE TABLE IF NOT EXISTS action_anchor(action_id TEXT PRIMARY KEY REFERENCES action(id), event_id TEXT NOT NULL REFERENCES event(id));
     `)
     setupSocial(this)
+    setupAppraisal(this)
   }
   one(sql,...args) { return this.db.prepare(sql).get(...args) }
   rows(sql,...args) { return this.db.prepare(sql).all(...args) }
@@ -101,20 +106,13 @@ export class CompanionCore {
       for (const role of recipients) {
         const inserted=this.run('INSERT OR IGNORE INTO observation(role,event_id) VALUES(?,?)',role,event.id)
         if (inserted.changes) {
-          this.run('INSERT INTO memory_delivery VALUES(?,?)',role,event.id)
+          this.onObservation?.(role,event)
           added++
         }
       }
       return {id:event.id,duplicate:Boolean(previous) && added===0,observerIds:event.observerIds}
     })
   }
-  undeliveredMemory(eventId) {
-    const filter=eventId ? 'WHERE d.event_id=?' : ''
-    return this.rows(`SELECT d.role,e.payload FROM memory_delivery d JOIN event e ON e.id=d.event_id
-      ${filter} ORDER BY e.rowid,d.role LIMIT 256`,...(eventId?[eventId]:[]))
-      .map(row=>({role:row.role,event:eventFrom(row)}))
-  }
-  acknowledgeMemory(role,eventId) { this.run('DELETE FROM memory_delivery WHERE role=? AND event_id=?',role,eventId) }
   turnResult(role,eventId) {
     const row=this.one('SELECT body FROM turn_result WHERE role=? AND event_id=?',role,eventId)
     return row && JSON.parse(row.body)
@@ -140,7 +138,9 @@ export class CompanionCore {
     // Moving past an expiry must also invalidate a model session which saw the old evidence.
     const expired=this.one(`SELECT COUNT(*) AS n FROM entry WHERE role=? AND type='goal'
       AND json_extract(body,'$.expiresAt') IS NOT NULL AND json_extract(body,'$.expiresAt')<=?`,roleId,this.clock()).n
-    return rev+expired
+    const expiredHypotheses=this.one(`SELECT COUNT(*) AS n FROM social_evidence
+      WHERE role=? AND expires_at<=?`,roleId,this.clock()).n
+    return rev+expired+expiredHypotheses
   }
   updateIdentity(roleId,patch) {
     token(roleId,'角色')
@@ -160,7 +160,7 @@ export class CompanionCore {
       row_number() OVER(PARTITION BY t.key,t.subject ORDER BY ${type==='goal'?'t.at DESC,':''}t.seq DESC) AS newest
       FROM entry t JOIN event e ON e.id=t.event_id LEFT JOIN reminder_retirement closure ON ?=1 AND closure.goal_entry=t.seq
       WHERE t.role=? AND t.type=?) WHERE (?=0 OR newest=1) ORDER BY ${order} LIMIT ?`,+latest,role,type,+latest,limit)
-    return rows.map(publicEntry)
+    return rows.map(row=>type==='relationship' && latest ? relationshipView(this,role,publicEntry(row)) : publicEntry(row))
   }
   current(role,type,key,subject) {
     const order=type==='goal' ? 't.at DESC,t.seq DESC' : 't.seq DESC'
@@ -168,35 +168,37 @@ export class CompanionCore {
       LEFT JOIN reminder_retirement closure ON closure.goal_entry=t.seq
       WHERE t.role=? AND t.type=? AND t.key=? AND t.subject=?
       ORDER BY ${order} LIMIT 1`,role,type,key,subject)
-    return row ? publicEntry(row) : null
+    if (!row) return null
+    return type==='relationship' ? relationshipView(this,role,publicEntry(row)) : publicEntry(row)
   }
   put(role,type,key,subject,e,body,sources) {
     this.run('INSERT INTO entry(role,type,key,subject,event_id,at,body,sources) VALUES(?,?,?,?,?,?,?,?)',
       role,type,key,subject,e.id,e.at,JSON.stringify(body),JSON.stringify(sources))
   }
   affect(role,identity) {
-    const now=this.clock()
-    const rows=this.rows(`SELECT d.valence,d.arousal,d.at FROM decision d
-      WHERE d.role=? AND d.at>=? ORDER BY d.at DESC LIMIT 96`,role,now-3*day)
-    let valence=identity.baselineValence, arousal=identity.baselineArousal
-    for (const row of rows) {
-      const weight=0.5**(Math.max(0,now-row.at)/(3*hour))
-      valence+=row.valence*weight
-      arousal+=row.arousal*weight
-    }
-    return {valence:rounded(clamp(valence,-1,1)),arousal:rounded(clamp(arousal,0,1))}
+    return readMind(this,role,identity).affect
   }
   decisions(role,limit) {
     return this.rows('SELECT event_id AS eventId,participation,audience,reason,at FROM decision WHERE role=? ORDER BY at DESC,rowid DESC LIMIT ?',role,limit)
   }
   recentObservations(role,scene) {
-    const anchor=this.eventFor(role,scene.eventId)
-    return this.rows(`SELECT e.payload FROM observation o JOIN event e ON e.id=o.event_id
-      WHERE o.role=? AND e.space_id=? AND e.at<=? ORDER BY e.at DESC,o.seq DESC LIMIT 8`,
-      role,scene.spaceId,anchor?.at ?? this.clock()).reverse().map(row=>{
-        const {id,actorId,text,kind,at}=eventFrom(row)
-        return {id,actorId,text:text.slice(0,800),kind,at}
-      })
+    const anchor=scene.eventId && this.eventFor(role,scene.eventId)
+    const pinned=new Map()
+    for (let e=anchor; e && !pinned.has(e.id) && pinned.size<8 && e.spaceId===scene.spaceId;
+      e=e.replyToId && this.eventFor(role,e.replyToId)) pinned.set(e.id,e)
+    const recent=this.rows(`SELECT e.payload FROM observation o JOIN event e ON e.id=o.event_id
+      WHERE o.role=? AND e.space_id=? AND e.at<=? ORDER BY e.at DESC,o.seq DESC LIMIT 32`,
+      role,scene.spaceId,anchor?.at ?? this.clock()).map(eventFrom)
+    const events=new Map()
+    let remaining=16000
+    for (const event of [...pinned.values(),...recent]) {
+      if (!remaining || events.has(event.id)) continue
+      const {id,actorId,text,kind,at,replyToId,mentionIds}=event
+      const excerpt=text.slice(0,Math.min(remaining,pinned.has(id) ? 4000 : 1400))
+      events.set(id,{id,actorId,text:excerpt,kind,at,replyToId,mentionIds,truncated:excerpt.length<text.length})
+      remaining-=excerpt.length
+    }
+    return [...events.values()].reverse().sort((a,b)=>a.at-b.at)
   }
   context(role,scene) {
     const view=normalizeScene(scene,role)
@@ -260,25 +262,23 @@ export class CompanionCore {
   instructions() { return [decisionInstructions,socialInstructions].join('\n') }
   profile(role) {
     const identity=this.identity(role)
-    return {roleId:role,identity,affect:this.affect(role,identity),relationships:this.entries(role,'relationship',40),
+    const impacts=this.rows(`SELECT source_id AS sourceId,at,superseded_by AS supersededBy,appraisal,snapshot
+      FROM mind_impact WHERE role=? ORDER BY seq DESC LIMIT 24`,role).map(({appraisal,snapshot,...row})=>
+        ({...row,appraisal:JSON.parse(appraisal),...JSON.parse(snapshot)}))
+    return {roleId:role,identity,affect:this.affect(role,identity),impacts,relationships:this.entries(role,'relationship',40),
       goals:this.entries(role,'goal',50),habits:this.entries(role,'habit',50),
       narrative:this.entries(role,'narrative',30,false),decisions:this.decisions(role,60),
       actions:this.rows('SELECT id,role AS roleId,space_id AS spaceId,text,reason,status,due_at AS dueAt,at FROM action WHERE role=? ORDER BY at DESC,rowid DESC LIMIT 60',role),
       identityHistory:this.rows('SELECT version,at FROM identity_version WHERE role=? ORDER BY version DESC LIMIT 20',role)}
   }
   addressee(role,e,target) {
-    const recipients=new Set([e.directPeerId || e.actorId])
-    if (e.visibility==='group') {
-      recipients.add('group')
-      for (const member of e.observerIds) recipients.add(member)
-      // The role roster omits humans. A previously observed human speaker in this
-      // room is also a valid addressee of a public reply to somebody else's turn.
-      const humans=e.humanIds || this.rows(`SELECT DISTINCT e.actor FROM observation o JOIN event e ON e.id=o.event_id
-        WHERE o.role=? AND e.space_id=? AND e.visibility='group' AND e.kind='message'
-        AND (e.actor='user' OR e.actor GLOB 'human:*')`, role,e.spaceId).map(row=>row.actor)
-      for (const human of humans) recipients.add(human)
-    }
-    return recipients.has(target) ? target : e.directPeerId || audience(e)
+    if (target === undefined) return e.directPeerId || audience(e)
+    const recipients = e.visibility === 'group'
+      ? new Set(['group', ...e.observerIds, ...(e.humanIds ?? [e.actorId])])
+      : new Set([e.directPeerId || e.actorId])
+    if (!target || target === role || target === 'system' || !recipients.has(target))
+      throw problem('指定对象不在当前受众内，请重新选择。',422)
+    return target
   }
   decisionSources(role,values=[]) {
     return ids(values,'判断来源',12).map(ref=>{
@@ -301,8 +301,7 @@ export class CompanionCore {
       const target=recipientScene ? this.expressionScene(role,recipientScene) : e
       const addressee=this.addressee(role,target,decision.audience)
       const reason=pick(decision.reason,350)
-      const v=number(decision.affect?.valence,-1,1), a=number(decision.affect?.arousal,-1,1)
-      this.run('INSERT INTO decision VALUES(?,?,?,?,?,?,?,?)',role,e.id,decision.participation,addressee,reason,v,a,e.at)
+      this.run('INSERT INTO decision VALUES(?,?,?,?,?,?)',role,e.id,decision.participation,addressee,reason,e.at)
       for (const item of distinctUpdates(decision.relationships,6,['subject'])) updateRelationship(this,role,e,item)
       const goals=[...distinctUpdates(decision.goals,6,['key'])]
       const dueGoal=commitment && goals.find(item=>pick(item.key,120)===commitment.key)
@@ -315,10 +314,13 @@ export class CompanionCore {
       // an edit to its goal can retire it or create a different follow-up.
       if (commitment) {
         let amendment=dueGoal
-        if (commitment.reminder && effect.completed && (!amendment || amendment.status==='open' && !(timeValue(amendment.dueAt)>this.clock())))
-          amendment={key:commitment.key,status:'done'}
+        if (commitment.reminder && effect.completed) {
+          const next=nextReminder(commitment.reminder,this.clock())
+          amendment=next ? {key:commitment.key,status:'open',kind:'commitment',text:next.timeText+' 提醒 '+next.task,reminder:next}
+            : {key:commitment.key,status:'done',reminder:commitment.reminder}
+        }
         if (amendment && (amendment.status!=='done' || effect.completed))
-          this.applyGoal(role,e,{...amendment,...(commitment.reminder && {reminder:commitment.reminder})},sources,reason,{...commitment,retry:effect.retry})
+          this.applyGoal(role,e,amendment,sources,reason,{...commitment,retry:effect.retry})
       }
       if (result) this.run('INSERT INTO turn_result VALUES(?,?,?)',role,e.id,JSON.stringify(result))
       return {participation:decision.participation,audience:addressee,reason,duplicate:false}

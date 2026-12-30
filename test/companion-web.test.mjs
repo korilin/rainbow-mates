@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resolveMemoryTime } from '../partner-server/memory/event.mjs'
+import { resolveTime } from '../partner-server/memory/time.mjs'
 import { createPartnerServer } from '../partner-server/server.mjs'
 import { bindPrivate, privateMessage, request, sendMessage, sendRecorded } from '../partner-server/public/partner-api.js'
 
@@ -93,6 +93,19 @@ test('a persisted private-window message is interpreted in its sending zone afte
   const stored=JSON.parse(service.companion.one('SELECT envelope FROM channel_message').envelope)
   assert.equal(stored.channel.timeZone,'Asia/Shanghai')
   assert.equal(stored.at,authoredAt)
-  const nextDay=resolveMemoryTime('明天',stored.at,stored.timeZone,{direction:'future'})
+  const nextDay=resolveTime({op:'offset',days:1},stored.at,stored.timeZone)
   assert.equal(new Date(nextDay.startMs).toISOString(),'2026-12-05T16:00:00.000Z')
+})
+
+test('profile presents causal changes and corrected estimates per commitment category',async()=>{
+  const {describeImpact,describeReliability}=await import('../partner-server/public/companion-profile.js')
+  const before={valence:.2,arousal:.3,duty:.12,rest:.22,connection:.62,curiosity:.6}
+  const impact=describeImpact({appraisal:{impact:'threat',intensity:'medium'},
+    before,after:{...before,valence:.1,arousal:.375,duty:.195},at:Date.now(),repetitions:2,supersededBy:'task-result'})
+  assert.match(impact.title,/压力.*强度中.*已撤销/u)
+  assert.match(impact.detail,/效价 0.2 → 0.1.*履约 12% → 20%.*重复 2 次.*更正来源 task-result/u)
+  assert.ok(!impact.detail.includes('探索'))
+  const record=describeReliability({subject:'fish',context:'上线安排',samples:3,kept:2,estimate:.6})
+  assert.equal(record.title,'fish · 上线安排')
+  assert.match(record.detail,/本人报告履约 2 次.*失约 1 次.*3 个承诺估计履约率 60%/u)
 })

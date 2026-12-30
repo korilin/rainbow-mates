@@ -31,13 +31,13 @@ test('a social claim belongs to a real person, holds competing interpretations a
   const initial = core.profile('dragon').relationships
   assert.equal(initial.length,1)
   assert.equal(initial[0].desire,'希望尽快发布')
-  assert.equal(initial[0].trust,0.66)
+  assert.deepEqual(initial[0].reliability,[])
   const late = observe('late','我发现了一个问题。',{at:42})
   const emotion = {sourceId:'late',quote:'发现了一个问题',value:'可能担忧',confidence:0.99,origin:'inferred'}
   decide(late,{relationships:[{subject:'human:lin',fields:{emotion},trust:{...claim,delta:0.2}}]})
   const later = core.profile('dragon').relationships[0]
   assert.equal(later.desire,initial[0].desire)
-  assert.equal(later.trust,initial[0].trust)
+  assert.deepEqual(later.reliability,initial[0].reliability)
   assert.equal(later.hypotheses.emotion[0].evidence[0].weight,0.65)
   assert.equal(later.hypotheses.emotion[0].evidence[0].sourceId,'late')
   assert.ok(later.hypotheses.emotion[0].evidence[0].learnedAt > 42)
@@ -143,11 +143,13 @@ test('a committed choice and cognition delta are atomic across failure and repla
 test('a public reply may address a known human besides the current speaker',t=>{
   const {core,observe}=world(t)
   observe('alice','我负责发布。',{actorId:'human:alice',actorName:'小林'})
-  const scene=observe('bob','我来测试。',{actorId:'human:bob',actorName:'小林'})
+  const scene=observe('bob','我来测试。',{actorId:'human:bob',actorName:'小林',humanIds:['human:alice','human:bob']})
   const reply=core.applyDecision('dragon',scene,{participation:'speak',audience:'human:alice'})
   assert.equal(reply.audience,'human:alice')
   const scene2=observe('bob2','还有问题吗？',{actorId:'human:bob',actorName:'小林'})
-  assert.equal(core.applyDecision('dragon',scene2,{participation:'speak',audience:'human:unknown'}).audience,'group')
+  for (const audience of ['human:unknown','human:alice','dragon']) {
+    assert.throws(()=>core.applyDecision('dragon',scene2,{participation:'speak',audience}),{status:422})
+  }
 })
 
 test('a witness retains who spoke and a task report belongs to the named actor', (t) => {
@@ -302,7 +304,7 @@ test('channel snapshots carry an explicit disclosure rule to expression; ordinar
     const decision = brain.choose(
       'dragon',
       reaction,
-      { ...plan, appraisal: { feedback: { status: 'success', quote: '看见你的确认了' } } },
+      { candidates:[plan.candidates[1]], appraisal: { feedback: { status: 'success', quote: '看见你的确认了' } } },
       { allowedKinds: ['listen'],publicOptions }
     )
     core.applyDecision(
@@ -335,4 +337,28 @@ test('channel snapshots carry an explicit disclosure rule to expression; ordinar
   } finally {
     channels.close()
   }
+})
+
+test('expired hypotheses leave the current view, and a corrected commitment revises its own context only',t=>{
+  const {core,observe,decide}=world(t)
+  const promise=observe('promise','我负责周五交付。')
+  const subject='human:lin'
+  decide(promise,{relationships:[{subject,fields:{intention:{
+    sourceId:'promise',quote:'我负责周五交付',value:'准备交付',origin:'reported',confidence:1,expiresAt:core.clock()+2
+  }}}]})
+  const epoch=core.contextEpoch('dragon')
+  assert.equal(core.current('dragon','relationship',subject,subject).intention,'准备交付')
+  const keep=observe('keep','我已按时交付。')
+  const commitment={context:'按期交付',pledgeId:'promise',pledgeQuote:'我负责周五交付',sourceId:'keep',quote:'已按时交付',status:'kept'}
+  decide(keep,{relationships:[{subject,commitment}]})
+  const current=()=>core.profile('dragon').relationships[0]
+  assert.deepEqual(current().reliability,[{context:'按期交付',kept:1,samples:1,estimate:.667}])
+  const broken=observe('broken','我弄错了，确实延期了。')
+  assert.equal(current().intention,'')
+  assert.ok(core.contextEpoch('dragon')>epoch)
+  decide(broken,{relationships:[{subject,commitment:{...commitment,status:'broken',sourceId:'broken',quote:'确实延期'}}]})
+  assert.deepEqual(current().reliability,[{context:'按期交付',kept:0,samples:1,estimate:.333}])
+  const rumor=observe('rumor','已经交付。',{actorId:'human:other'})
+  decide(rumor,{relationships:[{subject,commitment:{...commitment,sourceId:'rumor',quote:'已经交付'}}]})
+  assert.equal(current().reliability[0].estimate,.333)
 })

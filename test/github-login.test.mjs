@@ -155,7 +155,6 @@ test('账号回收和重启后仍保留独立记忆、角色、设备与消息',
   const channel=b.directory.bind({spaceId:'clubroom'})
   const message={id:'m-test',text:'只属于第二个账号'}
   b.channels.accept(b.channels.authenticate(channel.credential),message)
-  b.service.deliverMemory()
   b.service.saveRole('codex',{...b.service.roles().find(r=>r.id==='codex'),name:'另一个名字'})
   assert.notEqual(a.service.owner('codex'),b.service.owner('codex'))
   assert.ok(!a.service.roles().some(r=>r.name==='另一个名字'))

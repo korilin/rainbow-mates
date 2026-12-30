@@ -1,86 +1,28 @@
+import { readMind, parseImpact, applyImpact, supersedeImpact } from './appraisal.mjs'
 import { clamp, observedSource, problem, token } from './protocol.mjs'
 
-const hour = 3_600_000
+const week = 7 * 86400000
 const rounded = (n) => Math.round(n * 1000) / 1000
 const unit = (n, otherwise = 0.5) => (Number.isFinite(n) ? clamp(n, 0, 1) : otherwise)
-const signed = (n) => (Number.isFinite(n) ? clamp(n, -1, 1) : 0)
 const label = (value, size) => (typeof value === 'string' ? value.trim().slice(0, size) : '')
-const towards = (value, target, elapsed, halfLife) => target + (value - target) * 0.5 ** (elapsed / halfLife)
-const needs = ['connection', 'curiosity', 'rest', 'duty']
 const active = new Set(['speak', 'ask', 'work'])
 const internal = new Set(['listen', 'reflect', 'defer'])
 const interpersonal = new Set(['speak', 'ask'])
-// Positive values reduce the corresponding need, negative ones indicate expenditure.
-const relief = {
-  speak: { connection: 0.9, curiosity: 0.05, rest: -0.5, duty: 0.1 },
-  ask: { connection: 0.55, curiosity: 0.9, rest: -0.45, duty: 0.2 },
-  work: { connection: -0.15, curiosity: 0.45, rest: -0.9, duty: 1 },
-  listen: { connection: 0.1, curiosity: 0.1, rest: 0.55, duty: -0.05 },
-  reflect: { connection: -0.05, curiosity: 0.7, rest: 0.15, duty: 0.15 },
-  defer: { connection: -0.2, curiosity: -0.15, rest: 0.85, duty: -0.35 }
-}
-const traitForAction = { speak: 'sociability', ask: 'openness', work: 'persistence', reflect: 'openness' }
-
 export const plannerInstructions = [
-  '在当前角色的立场，提出这个时刻真正不同且可行的选择。根据原始谈话、自己的兴趣、能力、他人可能的意图与尚未核实的证据，估计每种选择的意义和可观察的预期。只给可核对的简短依据，勿记录隐式思考过程。',
-  '输出 JSON {"appraisal":{"focus":"此刻真正关心的事","uncertainty":0.5},"candidates":[{"kind":"ask","optionId":"复制公开备选中想问的那一项的真实 ID","reason":"具体缘由","expectation":"可见的后续反应","effort":0.3,"confidence":0.7},{"kind":"listen","reason":"同伴可能还在说明","expectation":"后续发言将提供细节","effort":0.1,"confidence":0.5}]}。例子只说明格式。',
-  'candidates 提出 2 到 6 项、至少两种 kind，至少含 listen、reflect 或 defer（倾听、反思、延后）。对想说的话、提问、工作，可各选多项公开备选；每项仅写其 kind 和 optionId 以及评价，不重复 topic/skill/audience/text/action。没有想采取的公开行动，可以只给不同的内部行动。按本人最终意愿从强到弱排列，服务端执行第一项获准的候选。综合自己的经历、关系、情绪、任务、精力和对话节奏自行取舍，@ 只提供注意线索。effort 是代价，confidence 是该选项原有目标达成的概率：任务看选中事项的验收，提问看这个具体问题是否获答。私有理由与预期不能改写所选目标。都是 0..1。可加与真实目标相符的 goalKey。',
-  '若公开选项有 canonical，比较 text 与 canonical，只有两者完全等义且无新增承诺、推断、删减或改变时间、对象、来源、状态时才能引用该项，并在候选中填 equivalent:true。否则选择其他选项。这也适用于联合发言。',
-  '本人独立选择是否说话和是否工作。要一边工作一边发言，就在 work 候选内额外填 speechOptionId，引用同一公开表中的一条 speak 或 ask；对方和原话取自这条引用。发言的 when 随公开选项固定。independent 可在工作被拒时独立送达；work_accepted 必须与所指工作同时选中。省略 when 时联合发言等待工作获准。可以比较同一个任务单独执行、执行并发言、只发言或安静的效果。联合候选的 effort 衡量整体，confidence/expectation 衡量工作，可用 speechConfidence/speechExpectation 分别评估发言收到回应的把握与预期。',
-  '现场轮数与发言次数是交流节奏的线索。结合个人精力、对话内容、对方是否在问你、你的义务与兴趣，决定是否继续深谈、开工或安静，轮数本身不决定行动。',
-  'appraisal.goalImpact 是这条观察对既有目标的阻碍或帮助，范围 -1..1；goalRelevance、novelty、uncertainty、socialDemand 均为 0..1。明确请求、抄送、向全群表达观点可以产生不同的 socialDemand。不要默认每句都是向用户或向你提问。',
+  '可选 appraisal 只描述自己收到新消息或得知真实行动结果时的感受。不按行动类别猜测收益，不把未发生的选择算作满足。可只给 focus（关注点）。',
+  '有实际影响时，提供 appraisal={focus,impact:"benefit"或"threat"或"neutral",intensity,novelty,uncertainty,calming,needs,support,contextKey}。强度、新异度与不确定性均为 none/low/medium/high。calming 为是否缓解紧张的布尔值。needs 只写有依据的 connection/curiosity/rest/duty，值为 increased（需求增加）或 satisfied（已满足）。',
+  'support 是实收事件 ID 数组，首项须为本次收到的消息 ID 或自己已生效的 outcomeId，其余为相关观察。contextKey 是重复情境的稳定短名。没有新证据就不写强度，不得重复强化旧感受。',
   '如果本条是对你以往公开行动的直接回应，appraisal.feedback 可写 {status:"success"或"failure",quote:"对方在本条中明确证实或否定原来预期的原话"}。沉默和一般转述不能当作证实。',
   '若自己的真实体验改变你对当时那种做法的偏好，可写 appraisal.preferenceEvidence={stance:"support"或"challenge",sourceIds:["亲自做过的选择、发出的消息或当前有效结果的事件 ID"]}。服务端从亲历读取行动种类、具体技能和话题。support 表示愿意再这样做，challenge 表示更不愿意。此项可省略。能力把握按同一行动类别、技能和话题的实际回执独立计算；工具步骤完成只能提供暂定线索。'
 ].join('\n')
 
-function restState(identity, goals, now) {
-  const open = goals.filter((goal) => goal.status === 'open' && (!goal.expiresAt || goal.expiresAt > now))
-  const urgency = Math.max(
-    0,
-    ...open.map((goal) => {
-      if (goal.dueAt == null) return goal.kind === 'commitment' ? 0.45 : 0.2
-      return unit(1 - (goal.dueAt - now) / (48 * hour), 0)
-    })
-  )
-  // These are pressure setpoints. Time alone gradually rebuilds curiosity and desire for contact.
-  return {
-    connection: 0.62,
-    curiosity: 0.6,
-    rest: unit(0.22 + 0.18 * identity.baselineArousal),
-    duty: unit(0.12 + 0.72 * urgency)
-  }
-}
-
-function applicationState(row, target, now) {
-  if (!row) return { drives: { ...target }, valence: 0, arousal: 0, focus: null, at: now }
-  const elapsed = Math.max(0, now - row.at)
-  const last = JSON.parse(row.drives)
-  const drives = Object.fromEntries(
-    needs.map((key) => [
-      key,
-      rounded(towards(last[key], target[key], elapsed, key === 'rest' ? 3 * hour : 9 * hour))
-    ])
-  )
-  return {
-    drives,
-    valence: towards(row.valence, 0, elapsed, 3 * hour),
-    arousal: towards(row.arousal, 0, elapsed, 2 * hour),
-    focus: row.focus ? JSON.parse(row.focus) : null,
-    at: now
-  }
-}
-
-function parseAppraisal(input) {
+export function parseAppraisal(core, role, event, input) {
   const raw = input && typeof input === 'object' ? input : {}
   const update = raw.preferenceEvidence
   const sourceIds = update?.sourceIds
   return {
     focus: label(raw.focus, 400),
-    goalRelevance: unit(raw.goalRelevance, 0),
-    goalImpact: signed(raw.goalImpact),
-    novelty: unit(raw.novelty, 0),
-    uncertainty: unit(raw.uncertainty, 0.5),
-    socialDemand: unit(raw.socialDemand, 0),
+    impact: parseImpact(core, role, event, raw),
     feedback:
       ['success', 'failure'].includes(raw.feedback?.status) && label(raw.feedback?.quote, 400)
         ? { status: raw.feedback.status, quote: label(raw.feedback.quote, 400) }
@@ -101,7 +43,7 @@ function parseAppraisal(input) {
 }
 
 function parseCandidate(input, publicOptions) {
-  if (!Object.hasOwn(relief, input?.kind) || !label(input.reason, 500) || !label(input.expectation, 500))
+  if ((!active.has(input?.kind) && !internal.has(input?.kind)) || !label(input.reason, 500) || !label(input.expectation, 500))
     return null
   let publicOption, speech
   if (input.speechOptionId !== undefined) {
@@ -122,8 +64,6 @@ function parseCandidate(input, publicOptions) {
     if (['text', 'action', 'skill', 'topic', 'audience'].some((key) => input[key] !== undefined))
       throw problem('外向候选只引用 optionId，具体内容、任务、能力、主题和受众由公开备选绑定。', 422)
   } else if (input.optionId !== undefined) throw problem('内部行动不引用公开备选。', 422)
-  if ((publicOption?.canonical || speech?.canonical) && input.equivalent!==true)
-    throw problem('选择转述前须核对原始陈述并确认等义。',422)
   return {
     kind: input.kind,
     ...(publicOption && { optionId: publicOption.optionId, publicOption, audience: publicOption.audience }),
@@ -134,13 +74,7 @@ function parseCandidate(input, publicOptions) {
     confidence: unit(input.confidence),
     skill: publicOption?.skill ?? (label(input.skill, 120) || input.kind),
     topic: publicOption?.topic ?? label(input.topic, 120),
-    goalKey: label(input.goalKey, 120),
-    relief: Object.fromEntries(
-      needs.map((key) => [
-        key,
-        Number.isFinite(input.needs?.[key]) ? signed(input.needs[key]) : relief[input.kind][key]
-      ])
-    )
+    goalKey: label(input.goalKey, 120)
   }
 }
 
@@ -157,14 +91,13 @@ export class CognitiveBrain {
   setup() {
     const core = this.core
     core.db.exec(`
-      CREATE TABLE IF NOT EXISTS brain_state(
-        role TEXT PRIMARY KEY,at INTEGER NOT NULL,drives TEXT NOT NULL,valence REAL NOT NULL,arousal REAL NOT NULL,focus TEXT
-      ) STRICT;
       CREATE TABLE IF NOT EXISTS brain_choice(
         role TEXT NOT NULL,event_id TEXT NOT NULL REFERENCES event(id),at INTEGER NOT NULL,kind TEXT NOT NULL,
         skill TEXT NOT NULL,topic TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(role,event_id)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS brain_choice_role_time ON brain_choice(role,at DESC);
+      CREATE INDEX IF NOT EXISTS brain_focus ON brain_choice(role)
+        WHERE json_extract(body,'$.appraisal.focus')<>'';
       CREATE TABLE IF NOT EXISTS brain_work(
         role TEXT NOT NULL,choice_id TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(role,choice_id),
         FOREIGN KEY(role,choice_id) REFERENCES brain_choice(role,event_id)
@@ -235,7 +168,34 @@ export class CognitiveBrain {
     return { estimate: rounded(likelihood(row.mass, row.positive)), mass: row.mass }
   }
 
+  // Reconstruct growth from currently supported, distinct choices. Revising a result
+  // removes its influence on every subsequent step without altering identity versions.
+  preferenceGrowth(role, scope, day) {
+    const votes=this.core.rows(`SELECT p.choice_id,p.stance,p.at,c.at AS experienced
+      FROM brain_current_preference p JOIN brain_choice c ON p.role=c.role AND p.choice_id=c.event_id
+      WHERE p.role=? AND p.kind=? AND p.skill=? AND p.topic=? AND p.valid=1 ORDER BY p.seq`,
+      role,scope.kind,scope.skill,scope.topic)
+    const days=new Set(), history=[]
+    let confidence=0.5, support=0, lastChange=null
+    for (const [i,vote] of votes.entries()) {
+      days.add(day.format(vote.experienced))
+      if (vote.stance==='support') support++
+      const total=i+1
+      if (total<3 || days.size<2 || (lastChange!==null && vote.at-lastChange<week)) continue
+      const target=likelihood(total,support)
+      // Conflicting evidence can erode an established tendency but cannot launch a new one.
+      const next=support===total || support===0 ? target : 0.5
+      const value=rounded(confidence+clamp(next-confidence,-.05,.05))
+      if (value===confidence) continue
+      history.push({at:vote.at,previous:confidence,value,samples:total,throughChoice:vote.choice_id})
+      confidence=value
+      lastChange=vote.at
+    }
+    return {confidence,history:history.slice(-8)}
+  }
+
   preferences(role) {
+    const day=new Intl.DateTimeFormat('en-CA',{timeZone:this.core.identity(role).timeZone})
     return this.core
       .rows(
         `SELECT kind,skill,topic,SUM(valid) AS samples,SUM(stance='support' AND valid=1) AS support,MAX(seq) AS latest
@@ -257,7 +217,7 @@ export class CognitiveBrain {
           topic: row.topic,
           samples: row.samples,
           support: row.support,
-          confidence: rounded(likelihood(row.samples, row.support)),
+          ...this.preferenceGrowth(role,row,day),
           sources
         }
       })
@@ -267,16 +227,10 @@ export class CognitiveBrain {
     const now = this.core.clock()
     const identity = this.core.identity(role)
     const goals = this.core.entries(role, 'goal', 40)
-    const state = applicationState(
-      this.core.one('SELECT * FROM brain_state WHERE role=?', role),
-      restState(identity, goals, now),
-      now
-    )
-    const base = this.core.affect(role, identity)
-    const affect = {
-      valence: rounded(signed(base.valence + state.valence)),
-      arousal: rounded(unit(base.arousal + state.arousal))
-    }
+    const {drives,affect} = readMind(this.core,role,identity,now)
+    const focus = this.core.one(`SELECT json_extract(body,'$.appraisal.focus') AS text,topic,
+      json_extract(body,'$.selected.goalKey') AS goalKey, event_id AS sourceId,at
+      FROM brain_choice WHERE role=? AND json_extract(body,'$.appraisal.focus')<>'' ORDER BY rowid DESC LIMIT 1`,role)
     const activities = this.core
       .rows(
         `SELECT kind,COUNT(*) AS samples,SUM(quality) AS mass,
@@ -285,23 +239,9 @@ export class CognitiveBrain {
         role
       )
       .map((row) => ({ ...row, estimate: rounded(likelihood(row.mass, row.positive)) }))
-    const traits = {}
-    const baseline = {
-      sociability: unit(0.5 + 0.25 * identity.baselineValence),
-      openness: unit(0.32 + 0.5 * identity.baselineArousal),
-      persistence: 0.5
-    }
-    for (const trait of Object.keys(baseline)) {
-      const rows = activities.filter((row) => traitForAction[row.kind] === trait)
-      const mass = rows.reduce((s, r) => s + r.mass, 0)
-      const positive = rows.reduce((s, r) => s + r.positive, 0)
-      const initial = unit(identity.temperament?.[trait], baseline[trait])
-      traits[trait] = {
-        baseline: initial,
-        value: rounded(likelihood(mass, positive, initial, 18)),
-        samples: rows.reduce((s, r) => s + r.samples, 0)
-      }
-    }
+    // Only explicit identity edits change temperament. Experience informs domain-specific preferences.
+    const traits=Object.fromEntries(Object.entries(identity.temperament).map(([key,baseline]) =>
+      [key,{baseline,value:baseline,samples:0}]))
     const capabilities = this.core
       .rows(
         `SELECT kind,skill,topic,COUNT(*) AS samples,SUM(quality) AS mass,
@@ -362,8 +302,8 @@ export class CognitiveBrain {
     return {
       identity,
       affect,
-      drives: state.drives,
-      focus: state.focus,
+      drives,
+      focus: focus ? {...focus} : null,
       goals: goals.filter((g) => g.status === 'open' && (!g.expiresAt || g.expiresAt > now)),
       recentPublicActs: engagement,
       development: { traits, activities, capabilities, preferences, history },
@@ -381,18 +321,16 @@ export class CognitiveBrain {
     if (!Array.isArray(proposal?.candidates) || proposal.candidates.length > 6)
       throw problem('需要为此次情境提出候选行动。', 422)
     const candidates = proposal.candidates.map((input) => parseCandidate(input, publicOptions))
-    if (candidates.some((item) => !item) || new Set(candidates.map((c) => c.kind)).size < 2)
-      throw problem('候选行动须有至少两种做法，各附理由和可核对的预期。', 422)
+    if (!candidates.length || candidates.some(item=>!item))
+      throw problem('至少提供一项行动及其理由和可核对的预期。',422)
     if (new Set(candidates.map(c => JSON.stringify([c.optionId || c.kind, c.speech?.optionId]))).size !== candidates.length)
       throw problem('请各评估一次不同的行动。', 422)
-    if (!candidates.some((candidate) => internal.has(candidate.kind)))
-      throw problem('候选中须有一种可安静进行的做法。', 422)
-    const appraisal = parseAppraisal(proposal.appraisal)
+    const appraisal = parseAppraisal(this.core,role,observed,proposal.appraisal)
     const mentioned = observed.mentionIds.includes(role)
     const context = this.context(role, observed)
     const allowed = allowedKinds && new Set(allowedKinds)
     const feasible = allowed ? candidates.filter(c => allowed.has(c.kind) && (!c.speech || allowed.has(c.speech.kind))) : candidates
-    if (!feasible.length) throw problem('当前环境中没有可行的候选行动。', 422)
+    if (feasible[0] !== candidates[0]) throw problem('当前环境中没有可行的候选行动。', 422)
     // The private planner ranks actions. Historical outcomes calibrate predictions
     // for later reflection, never silently override the role's stated preference.
     const predict = candidate => {
@@ -418,28 +356,6 @@ export class CognitiveBrain {
     }
   }
 
-  writeState(role, state) {
-    this.core.run(
-      `INSERT INTO brain_state(role,at,drives,valence,arousal,focus) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(role) DO UPDATE SET at=excluded.at,drives=excluded.drives,valence=excluded.valence,arousal=excluded.arousal,focus=excluded.focus`,
-      role,
-      state.at,
-      JSON.stringify(state.drives),
-      signed(state.valence),
-      signed(state.arousal),
-      state.focus && JSON.stringify(state.focus)
-    )
-  }
-
-  liveState(role) {
-    const now = this.core.clock()
-    return applicationState(
-      this.core.one('SELECT * FROM brain_state WHERE role=?', role),
-      restState(this.core.identity(role), this.core.entries(role, 'goal', 40), now),
-      now
-    )
-  }
-
   commit(role, event, choice) {
     return this.atomic(() => {
       const stored = this.core.eventFor(role, event?.id)
@@ -457,31 +373,11 @@ export class CognitiveBrain {
         JSON.stringify(choice)
       )
       if (!inserted.changes) return false
-      const state = this.liveState(role)
-      if (internal.has(selected.kind)) this.applyRelief(state, selected.relief)
-      state.drives.curiosity = unit(state.drives.curiosity + 0.12 * appraisal.uncertainty * appraisal.novelty)
-      state.drives.duty = unit(
-        state.drives.duty + (0.1 * appraisal.goalRelevance * (1 - appraisal.goalImpact)) / 2
-      )
-      state.valence += 0.18 * appraisal.goalImpact * appraisal.goalRelevance
-      state.arousal += 0.1 * (appraisal.novelty + Math.abs(appraisal.goalImpact)) * appraisal.goalRelevance
-      if (appraisal.focus)
-        state.focus = {
-          text: appraisal.focus,
-          topic: selected.topic,
-          goalKey: selected.goalKey,
-          sourceId: stored.id,
-          at: state.at
-        }
-      this.writeState(role, state)
+      applyImpact(this.core,role,appraisal.impact)
       if (appraisal.feedback) this.socialFeedback(role, stored, appraisal.feedback)
       this.recordPreference(role, stored, appraisal.preferenceEvidence)
       return true
     })
-  }
-
-  applyRelief(state, shifts) {
-    for (const key of needs) state.drives[key] = rounded(unit(state.drives[key] - shifts[key] * 0.13))
   }
 
   recordWork(role, choiceId) {
@@ -497,9 +393,6 @@ export class CognitiveBrain {
         this.core.clock()
       )
       if (!inserted.changes) return false
-      const state = this.liveState(role)
-      this.applyRelief(state, choice.selected.relief)
-      this.writeState(role, state)
       // Outcome observations can reach the private journal before the action-start receipt.
       for (const row of this.core.rows(
         `SELECT e.payload FROM event e JOIN observation o ON e.id=o.event_id
@@ -537,9 +430,6 @@ export class CognitiveBrain {
         kind
       )
       if (!inserted.changes) return false
-      const state = this.liveState(role)
-      this.applyRelief(state, isDelivery ? relief.speak : selected.speech ? relief[kind] : selected.relief)
-      this.writeState(role, state)
       return true
     })
   }
@@ -553,7 +443,7 @@ export class CognitiveBrain {
       JOIN brain_choice c ON c.role=p.role AND c.event_id=p.choice_id
       WHERE p.message_id=? AND p.role=? AND p.kind='speak')
       SELECT 1 FROM utterance WHERE json_extract(opt,'$.text')=?
-      AND json_type(opt,'$.factId')='text' AND json_array_length(opt,'$.statements')>0`,
+      AND json_array_length(opt,'$.used')>0`,
       sourceId.slice('message:'.length),speakerId,body))
   }
 
@@ -670,7 +560,7 @@ export class CognitiveBrain {
     const act = secondary ? choice.selected.speech : choice.selected
     const predicted = secondary ? choice.selected.speechPredicted : choice.predicted
     const prior = this.core.one(
-      'SELECT status,quality FROM brain_resolved_prediction WHERE role=? AND choice_id=? AND kind=?',
+      'SELECT event_id FROM brain_resolved_prediction WHERE role=? AND choice_id=? AND kind=?',
       role,
       choiceId,
       kind
@@ -723,17 +613,10 @@ export class CognitiveBrain {
       )
     const effective = Boolean(updated?.changes)
     const after = this.performance(role, act).estimate
-    const newEffect = (2 * Number(status === 'success') - 1) * quality
-    const priorEffect = prior ? (2 * Number(prior.status === 'success') - 1) * prior.quality : 0
-    // Replayed or correlated telemetry cannot repeatedly train mood or disposition. A final
-    // task failure can reverse an earlier successful tool invocation in the same prediction.
-    if (effective && newEffect !== priorEffect) {
-      const state = this.liveState(role)
-      state.valence += 0.12 * (newEffect - priorEffect)
-      state.arousal += 0.07 * (Math.abs(newEffect) - Math.abs(priorEffect))
-      state.drives.duty = unit(state.drives.duty - 0.09 * (newEffect - priorEffect))
-      this.writeState(role, state)
-    }
+    // A receipt is evidence of performance, not a verdict on how the role should feel.
+    // Social responses are distinct observations; only telemetry about the same
+    // executed action replaces an earlier provisional result.
+    if (effective && prior && domain!=='social') supersedeImpact(this.core,role,prior.event_id,event.id)
     this.core.run(
       'UPDATE brain_feedback SET changes=? WHERE role=? AND event_id=?',
       JSON.stringify({

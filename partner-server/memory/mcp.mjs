@@ -1,3 +1,4 @@
+import { queryInstructions } from './query-plan.mjs'
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -5,10 +6,12 @@ import { once } from 'node:events'
 const maxQuestionLength = 64_000
 const searchTool = {
   name: 'memory_search',
-  description: 'Search your own previously learned memories using one question, evidence item or error as query. For multiple questions use each question’s query. Repeating the observed message returns scoped questions; more=true means search that query from its first page. Results include IDs, versions and evidence. Asking for the words of an explicitly referenced message can return quotedSource, or targetQuotedSources per subject, with its original speaker and UTF-16 range. For lists, repeat the same query with after=nextCursor until no cursor is returned. Searching does not count as using a memory.',
+  description: 'Search your own observations. Supply one query, repeat with after=nextCursor for additional pages. Candidate rows require adjudication against their cited sources and versions. Only verified receipts can confirm execution. Incomplete coverage cannot establish absence. When querying an explicit reply verbatim, quotedSource contains the authorized original. Reading is not adoption.',
   inputSchema: {
     type: 'object', required: ['query'], additionalProperties: false,
     properties: {
+      interpretation: {type:'object',properties:{want:{type:'string'},answerRole:{type:'string'},list:{type:'boolean'},
+        cues:{type:'array',items:{type:'object'}},restrict:{type:'array',items:{type:'object'}}},additionalProperties:false},
       query: { type: 'string', minLength: 1, maxLength: maxQuestionLength },
       limit: { type: 'integer', minimum: 1, maximum: 12 },
       after: { type: 'string', minLength: 1, maxLength: 128 },
@@ -107,22 +110,24 @@ export class MemoryMcp {
       return {content:content(grant.readSource(args.start))}
     }
     if (params?.name !== searchTool.name || !args || typeof args !== 'object' || Array.isArray(args)
-      || Object.keys(args).some(key => !['query', 'limit', 'after'].includes(key))
+      || Object.keys(args).some(key => !['query', 'limit', 'after','interpretation'].includes(key))
+      || args.interpretation!==undefined && (!args.interpretation || typeof args.interpretation!=='object' || Array.isArray(args.interpretation))
       || typeof args.query !== 'string' || !args.query.trim() || args.query.length > maxQuestionLength
       || args.after !== undefined && (typeof args.after !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(args.after))
       || args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 12)) return fail('Invalid memory_search arguments.')
     const query = args.query.trim()
-    if (args.after && grant.pages.get(query) === args.after) grant.pages.delete(query)
+    const pageKey=JSON.stringify([query,args.interpretation])
+    if (args.after && grant.pages.get(pageKey) === args.after) grant.pages.delete(pageKey)
     else {
       if (grant.calls >= 8) return fail('This turn has reached its memory search budget.')
       grant.calls++
     }
     try {
       grant.signal.throwIfAborted()
-      const result = await grant.search(query, args.limit ?? 12, args.after)
+      const result = await grant.search(query, args.limit ?? 12, args.after,args.interpretation)
       grant.signal.throwIfAborted()
       if (!grant.active) return fail('This memory session has ended.')
-      if (result.nextCursor) grant.pages.set(query, result.nextCursor)
+      if (result.nextCursor) grant.pages.set(pageKey, result.nextCursor)
       return { content: content(result) }
     } catch {
       return fail('Memory search is currently unavailable.')

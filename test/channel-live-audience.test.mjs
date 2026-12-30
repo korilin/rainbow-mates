@@ -7,7 +7,7 @@ import {mkdtemp,rm} from 'node:fs/promises'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createPartnerServer} from '../partner-server/server.mjs'
 import {recordedDelivery} from '../shared/channel-delivery.mjs'
-import {drafting,planning,modelPlan,optionsReply,offered} from '../test-support/brain-model.mjs'
+import {drafting,planning,modelPlan,expressionReply,reviewing,json} from '../test-support/brain-model.mjs'
 
 async function until(read) {
   for (let i=0;i<500;i++) {
@@ -23,7 +23,7 @@ async function room(t,model) {
   let now=Date.parse('2026-12-03T14:00:00+08:00'),server
   const start=async()=>{
     server=createPartnerServer({apiKey:'fixture',serviceOptions:{dataDirectory:dir,workspaceRoot:dir,allowWrite:true,
-      createMemory:null,clock:()=>now,locate:()=>'/fixture',readCatalog:async()=>({models:[{id:'fixture',efforts:[]}]}),run:model}})
+      createMemory:null,clock:()=>now,locate:()=>'/fixture',readCatalog:async()=>({models:[{id:'fixture',efforts:[]}]}),run:opts=>reviewing(opts.prompt)?json({valid:true}):model(opts)}})
     server.http.listen(0,'127.0.0.1')
     await once(server.http,'listening')
   }
@@ -48,7 +48,7 @@ const section=(prompt,key)=>JSON.parse(prompt.split('\n').find(l=>l.startsWith('
 const secret='灰紫密样编号九七'
 const trigger='开工吧，也向新同事问个好。'
 const safe='欢迎来参加打样。'
-const listen=prompt=>drafting(prompt)?optionsReply([]):modelPlan(prompt,'listen')
+const listen=prompt=>modelPlan(prompt,'listen')
 
 test('成员在拟稿中加入，原收件只学习一次，重拟只使用新听众可看的材料，工作与交付属于新登记',async t=>{
   const drafts=[], tasks=[], hold=Promise.withResolvers()
@@ -60,15 +60,13 @@ test('成员在拟稿中加入，原收件只学习一次，重拟只使用新�
     const {event,members}=section(prompt,'members')
     if (event.text!==trigger) return listen(prompt)
     if (drafting(prompt)) {
-      drafts.push({prompt,members:members.map(m=>m.id),original:event.observerIds,reply:event.replyToId,targets:section(prompt,'self').availableAudiences})
+      drafts.push({prompt,members:members.map(m=>m.id),original:event.observerIds,reply:event.replyToId,targets:members.map(m=>m.id)})
       if (drafts.length===1) await hold.promise
       const text=drafts.length===1 ? secret : safe
-      const audience=drafts.length===1?'user':'human:new'
-      return optionsReply([{kind:'ask',audience,text},{kind:'work',action:{kind:'start',access:'read',title:'打样',instructions:'整理公开样张。'}}])
+      return expressionReply({action:{kind:'start',access:'read',title:'打样',instructions:'整理公开样张。'}},{text})
     }
-    const proposal=JSON.parse(modelPlan(prompt,'work').text)
-    proposal.candidates[0].speechOptionId=offered(prompt).find(item=>item.kind==='ask').optionId
-    return {text:JSON.stringify(proposal)}
+    const audience=section(prompt,'self').availableAudiences.includes('human:new')?'human:new':'user'
+    return modelPlan(prompt,'work',{intent:{speech:{kind:'ask',purpose:'clarify',audience}}})
   })
   const privateRoom=await w.bind(['fish'],['user'],{disclosure:'participants'})
   await w.post(privateRoom,'swatch',secret)
@@ -112,10 +110,10 @@ test('旧收件首次处理使用当前登记，participants 扩容后仍可私�
     const {event}=section(prompt,'members')
     if (![pub,restricted].includes(event.text)) return listen(prompt)
     if (drafting(prompt)) {
-      shown.push({text:event.text,targets:section(prompt,'self').availableAudiences})
-      return optionsReply([{kind:'speak',text:'很高兴在这里见面。'}])
+      shown.push({text:event.text,targets:section(prompt,'members').members.map(m=>m.id)})
+      return expressionReply({text:'很高兴在这里见面。'})
     }
-    plans.push({text:event.text,options:offered(prompt)})
+    plans.push({text:event.text,outward:section(prompt,'self').allowedKinds.filter(k=>['work','ask','speak'].includes(k))})
     return modelPlan(prompt,event.text===pub?'speak':'reflect')
   })
   const old=await w.bind()
@@ -133,7 +131,7 @@ test('旧收件首次处理使用当前登记，participants 扩容后仍可私�
   await until(()=>plans.some(p=>p.text===restricted))
   assert.deepEqual(shown.map(s=>s.text),[pub])
   assert.ok(shown[0].targets.includes('human:new') && shown[0].targets.includes('green'))
-  assert.deepEqual(plans.find(p=>p.text===restricted).options,[])
+  assert.deepEqual(plans.find(p=>p.text===restricted).outward,[])
   for (const id of ['old-public','old-private']) {
     const row=w.core.one("SELECT id FROM channel_message WHERE json_extract(envelope,'$.id')=?",id)
     assert.ok(w.core.eventFor('fish',row.id))
@@ -149,9 +147,9 @@ test('离开后重入使旧草稿失效，持续变动延后同一收件，重�
     if (event.text!==text) return listen(prompt)
     if (drafting(prompt)) {
       const index=seen.length
-      seen.push(section(prompt,'self').availableAudiences)
+      seen.push(section(prompt,'members').members.map(m=>m.id))
       if (gates[index]) await gates[index].promise
-      return optionsReply([{kind:'speak',text:'第'+(index+1)+'份草稿。'}])
+      return expressionReply({text:'第'+(index+1)+'份草稿。'})
     }
     return modelPlan(prompt,'speak')
   })
@@ -180,8 +178,8 @@ test('公开提问可以在收紧后的群内作答；同一名单转为公开�
   const w=await room(t,async({prompt})=>{
     const {event}=section(prompt,'members')
     if (event.actorId!=='user') return listen(prompt)
-    if (drafting(prompt)) return optionsReply([{kind:'speak',text:'收到，稍后核对。'}])
-    const allowed=offered(prompt).some(o=>o.kind==='speak')
+    if (drafting(prompt)) return expressionReply({text:'收到，稍后核对。'})
+    const allowed=section(prompt,'self').allowedKinds.includes('speak')
     decisions.push([event.text,allowed])
     return modelPlan(prompt,allowed?'speak':'reflect')
   })
@@ -209,8 +207,8 @@ test('发布失败的持久草稿在扩容重启后失效，同一观察只提�
     if (event.text!=='继续记录。') return listen(prompt)
     if (drafting(prompt)) {
       drafts++
-      const wide=section(prompt,'self').availableAudiences.includes('green')
-      return optionsReply([{kind:'speak',text:wide?'这是新场合的发言。':'这是原场合的发言。'}])
+      const wide=section(prompt,'members').members.map(m=>m.id).includes('green')
+      return expressionReply({text:wide?'这是新场合的发言。':'这是原场合的发言。'})
     }
     return modelPlan(prompt,'speak')
   })
@@ -238,12 +236,12 @@ test('扩容后旧公开事实可回忆，但模型指定新读者打不开的�
     if (event.text!==invitation) return listen(prompt)
     if (drafting(prompt)) {
       const state=section(prompt,'self')
-      if (state.self.roleId!=='fish') return optionsReply([])
+      assert.equal(state.self.roleId,'fish')
       assert.ok(state.workingMemory.some(row=>row.text===sentence))
-      assert.ok(!state.availableReplyTargets.some(row=>row.id===oldId))
-      return optionsReply([{kind:'speak',text:independent,replyToId:attempts++===0?oldId:null}])
+      assert.ok(!state.replyTargets.some(row=>row.id===oldId))
+      return expressionReply({text:independent})
     }
-    return modelPlan(prompt,section(prompt,'role').role.id==='fish'?'speak':'listen')
+    return section(prompt,'self').self.roleId==='fish' ? modelPlan(prompt,'speak',{intent:{replyToId:attempts++===0?oldId:null}}) : listen(prompt)
   })
   const small=await w.bind()
   await w.post(small,'launch',sentence)

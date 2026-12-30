@@ -14,8 +14,8 @@ export function hideCompanionDraft(value) {
 export const decisionInstructions = [
   '你有自己的经历、偏好和长期目标。先考虑是谁对谁说话、自己有什么兴趣或承诺。@ 可能在提问，也可能在抄送。',
   '普通观点可以只倾听。有充分依据时可直接与同伴讨论、提出自己的意见或调整本人任务。安静也可发生学习。按时间、发言人和来源区分亲历、别人的转述和自己的推断。',
-  '可选 affect 表示效价 valence 与唤醒水平 arousal 的有界变化。可选 goals 为 [{key,kind,text,status,dueAt,expiresAt,followUpText}]。kind 为 interest/commitment/goal，status 为 open/done/cancelled。明确已有承诺时沿用它的 key。followUpText 描述待重新考虑的后续意图，时间用带时区 ISO 或毫秒数。',
-  '在 audience 字段指定 group、当前谈话中的真人 ID 或同伴 ID。社会判断、个人目标与回忆留在私有策划材料中。'
+  '可选 goals 为 [{key,kind,text,status,dueAt,expiresAt,followUpText}]。kind 为 interest/commitment/goal，status 为 open/done/cancelled。明确已有承诺时沿用它的 key。followUpText 描述待重新考虑的后续意图，时间用带时区 ISO 或毫秒数。',
+  '在 intent.audience 字段指定 group、当前谈话中的真人 ID 或同伴 ID。社会判断、个人目标与回忆留在私有策划材料中。'
 ].join('\n')
 
 export function problem(message, status = 400) {

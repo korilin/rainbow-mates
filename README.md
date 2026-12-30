@@ -20,7 +20,7 @@ npm run setup:partner-model
 PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" RAINBOW_CLOUD=1 npm run start:partner
 ```
 
-将 `RAINBOW_PARTNER_KEY` 设为你生成的随机密钥。`setup:partner-model` 下载并核对固定版本的记忆模型，首次完整下载约 592 MB。也可以用 `PARTNER_MODEL_DIRECTORY` 指向已准备好的模型目录。缺少向量模型时仍可管理角色和执行会话。消息与角色状态存入 social.sqlite，正式记忆存入 experience.sqlite。结构字段和全文检索可独立使用，编码器恢复后补建向量。
+将 `RAINBOW_PARTNER_KEY` 设为你生成的随机密钥。`setup:partner-model` 下载并核对固定版本的记忆模型，首次完整下载约 592 MB。也可以用 `PARTNER_MODEL_DIRECTORY` 指向已准备好的模型目录。缺少向量模型时仍可管理角色和执行会话。第 4 版将消息、角色状态与正式记忆存入同一个 social.sqlite。旧库与旧备份不可直接使用。切换前停服并保存原目录，新目录需重新配置角色并绑定设备。结构字段和全文检索可独立使用，编码器恢复后补建向量。
 
 1. 启动前配置 GitHub OAuth App 的 `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_OWNER_ID`（账号数字 ID）与 `RAINBOW_ORIGIN`（HTTPS 根地址，不带末尾斜线）。回调地址为 `RAINBOW_ORIGIN/auth/github/callback`。管理密钥只用于本地运维。部署细节见[登录与设备授权](docs/multi-device-design.md#运行和恢复)。
 2. 在另一个终端执行 `npm ci` 和 `npm start`，或打开已打包的 Rainbow Mates。进入「设置 → Partner Server」，填写服务地址并点击「使用 GitHub 登录」。在角色管理网页用同一账号登录，配置模型。云端模式需要单独注册执行设备。
@@ -28,9 +28,9 @@ PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" RAINBOW_CLOUD=1 npm run start:partner
 
 ### 推理开销与暂停
 
-服务启动后，例行思考默认关闭。可以在角色档案单独开启。到期承诺仍能唤醒角色，前提是允许主动行动且处于非安静时段。聊天、记忆提取、空闲整理、到期行动和任务都可能调用已登录的模型。单次聊天通常包含公开拟稿和私下选择，还可能有问题解释或证据核对。
+服务启动后，例行思考默认关闭。可以在角色档案单独开启。到期承诺仍能唤醒角色，前提是允许主动行动且处于非安静时段。聊天、记忆提取、空闲整理、到期行动和任务都可能调用已登录的模型。每条实收消息按角色独立理解和选择。沉默通常需要两次推理，公开发言或工作增加一次表达和一次核验。后台记忆提取、补查、格式重试与任务执行另计。已接受的提醒按到期约定发送，不再请求模型。
 
-每次调用原生运行时前，服务在 social.sqlite 的 inference_log 预扣一次。失败、取消和重启不退还。默认按 UTC 统计，全服务每天 96 次、每月 960 次，单角色每天 60 次，后台每天合计 36 次，其中自主唤醒每天最多 6 次。同一角色处理同一前台事件累计最多 12 次。同一话题下角色发言引发的推理每天合计最多 24 次。单次提示限 256000 字节。这些数字限制的是运行时启动次数。一次原生会话内部仍可多轮请求，无法据此保证具体金额或 token 上限。
+每次调用原生运行时前，服务在 social.sqlite 的 inference_log 预扣一次。失败、取消和重启不退还。默认按 UTC 统计，每账户每天 96 次、每月 960 次，单角色每天 60 次，后台每天合计 36 次，其中自主唤醒每天最多 6 次。同一角色处理同一前台事件累计最多 12 次。同一话题下角色发言引发的推理每天合计最多 24 次。单次提示限 256000 字节。这些数字限制的是运行时启动次数。一次原生会话内部仍可多轮请求，无法据此保证具体金额或 token 上限。
 
 可在启动进程前通过环境变量 `RAINBOW_INFERENCE_LIMITS` 覆盖单项，例如 `'{"day":20,"month":100,"background":5,"wake":0}'`。完整键名见 `GET /v1/state` 的 `inference.limits`。设置 `day` 为 0 可以禁止新的推理调用。管理页显示当日和当月用量。接口另按角色、运行时和用途分组。
 
@@ -98,7 +98,7 @@ node partner-server/backup.mjs restore ./rainbow-partner.backup .
 
 ## 服务接口
 
-角色、模型、备份与设置使用管理员 `/v1` 接口。桌面端使用 GitHub 登录后签发的设备令牌向 `POST /v2/channels` 绑定渠道，随后以渠道凭据向 `POST /v2/messages` 发送原文，并通过 `/v2/connect` WebSocket 或 `GET /v2/outputs?after=…` 接收结果。即时发言在服务接收时确定时刻与成员。需要沿用客户端原发时间的消息，由受信集成用 `POST /v2/channel-deliveries` 递交发言时留存的渠道版本和作者证明，作者离群后仍可按发言时的成员名单完成投递。模型凭据保留在执行设备。云端保存任务与角色记忆。协议示例、记忆表结构与功能 A/B 的查找过程见[技术方案](./docs/partner-companion-design.md)、[记忆文档](./docs/rainbow-mates-memory.md)和[交互说明页](./docs/partner-companion-report.html)。
+角色、模型、备份与设置使用管理员 `/v1` 接口。桌面端使用 GitHub 登录后签发的设备令牌向 `POST /v2/channels` 绑定渠道，随后以渠道凭据向 `POST /v2/messages` 发送原文，并通过 `/v2/connect` WebSocket 或 `GET /v2/outputs?after=…` 接收结果。即时发言在服务接收时确定时刻与成员。需要沿用客户端原发时间的消息，由受信集成用 `POST /v2/channel-deliveries` 递交发言时留存的渠道版本和作者证明，作者离群后仍可按发言时的成员名单完成投递。模型凭据保留在执行设备。云端保存任务与角色记忆。实际运行路径及验证方法见[第 4 版角色系统](./docs/companion-runtime.md)。架构提案与 A/B 的示例可查看[交互说明页](./docs/companion-refactor.html)。
 
 ```sh
 npm test
@@ -109,7 +109,7 @@ npm run build
 
 角色素材来源及使用说明见 [素材署名](./public/art/NOTICE.md)。
 
-角色大脑使用个人经历评价候选行动并核对实际结果，独处也能反思。模块、状态表、能力预测及反证机制见[角色大脑设计](./docs/partner-brain-design.md)。以下联调命令会实际消耗模型额度，离线验证只需运行 npm test。联调使用本机已登录的原生运行时和隔离数据目录。它们在群里投递 A、B 的排期，改用桌宠分别核对两项日期、大肥鱼的原话、实际结果和角色兴趣，再验证一次独处时的自主决定。模型名和推理强度可替换为本机已配置的选项。
+角色根据个人经历决定参与方式，发言和任务可以同时进行。以下联调命令会实际消耗模型额度，离线验证只需运行 npm test。联调使用本机已登录的原生运行时和隔离数据目录。它们在群里投递 A、B 的排期，改用桌宠分别核对两项日期、大肥鱼的原话、实际结果和角色兴趣，再验证一次独处时的自主决定。模型名和推理强度可替换为本机已配置的选项。
 
 ```sh
 node scripts/verify-partner-brain.mjs codex gpt-6.2-sol low

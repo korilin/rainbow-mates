@@ -1,4 +1,4 @@
-import { observedSource } from './protocol.mjs'
+import { observedSource, timeValue } from './protocol.mjs'
 
 // Claims about another mind and a narrator's self-interpretations stay hypotheses.
 // Each vote points to an actual observed event and carries the model prediction's confidence.
@@ -10,18 +10,26 @@ const rounded = n => Math.round(n * 1000) / 1000
 const strength = n => Number.isFinite(n) ? clamp(n, 0, 1) : 0.5
 
 export const socialInstructions = [
-  '可选 relationships 为 [{subject,fields,trust}]。只更新本轮实际获得证据的字段。fields 的键为 belief/desire/intention/emotion/impression。',
-  '每个字段为 {value,origin,confidence,sourceId,quote,revises?}。sourceId 是本人实收的事件 ID，quote 是逐字引文。origin 为 reported（对方本人明说）、observed（亲见行为）或 inferred（推测心理）。confidence 在 0..1。支持同一假设沿用原 value；反证时 revises 写原 value，提供新的观察，可省略替代 value。',
-  'trust 为可选 {delta,confidence,sourceId,quote}，delta 在 -0.2..0.2，证据须涉及这个人。habit 和 narrative 可各写 {key,text,stance,sourceId,quote}。stance 为 support 或 counter。反例沿用同一个 key。描述外部行动习惯时使用本人任务或工具回执；明确的发言习惯可加 activity:"speech" 并引本人说过的话。叙事需区分“我听到别人说过”“我自己说过”与“我的行动取得了结果”。推断和感想只是可修正的解释。'
+  '可选 relationships 为 [{subject,fields,commitment}]。只更新本轮实际获得证据的字段。fields 的键为 belief/desire/intention/emotion/impression。',
+  '每个字段为 {value,origin,confidence,sourceId,quote,revises?,expiresAt?}。sourceId 是本人实收的事件 ID，quote 是逐字引文。origin 为 reported（对方本人明说）、observed（亲见行为）或 inferred（推测心理）。confidence 在 0..1。支持同一假设沿用原 value；expiresAt 可给出假设失效的带时区 ISO 日期时间。反证时 revises 写原 value，提供新的观察，可省略替代 value。',
+  'commitment 可选 {context,pledgeId,pledgeQuote,sourceId,quote,status}。仅对本人明确承诺及其后来亲口确认的履行 kept 或失约 broken 作记录。context 指承诺所属事项类别。未知不记录。habit 和 narrative 可各写 {key,text,stance,sourceId,quote}。stance 为 support 或 counter。反例沿用同一个 key。描述外部行动习惯时使用本人任务或工具回执；明确的发言习惯可加 activity:"speech" 并引本人说过的话。叙事需区分“我听到别人说过”“我自己说过”与“我的行动取得了结果”。推断和感想只是可修正的解释。'
 ].join('\n')
 
 export function setupSocial(core) {
   core.db.exec(`CREATE TABLE IF NOT EXISTS social_evidence(
     seq INTEGER PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL, dimension TEXT NOT NULL,
     claim TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES event(id), learned_from TEXT NOT NULL REFERENCES event(id),
-    quote TEXT NOT NULL, origin TEXT NOT NULL, weight REAL NOT NULL, learned_at INTEGER NOT NULL,
+    quote TEXT NOT NULL, origin TEXT NOT NULL, weight REAL NOT NULL, learned_at INTEGER NOT NULL,expires_at INTEGER,
     UNIQUE(role,subject,dimension,claim,source_id));
-    CREATE INDEX IF NOT EXISTS social_claim ON social_evidence(role,subject,dimension,claim,seq);`)
+    CREATE INDEX IF NOT EXISTS social_claim ON social_evidence(role,subject,dimension,claim,seq);
+    CREATE TABLE IF NOT EXISTS social_commitment(
+      seq INTEGER PRIMARY KEY,role TEXT NOT NULL,subject TEXT NOT NULL,context TEXT NOT NULL,
+      pledge_id TEXT NOT NULL,pledge_quote TEXT NOT NULL,source_id TEXT NOT NULL,quote TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('kept','broken')), learned_from TEXT NOT NULL REFERENCES event(id),
+      UNIQUE(role,subject,pledge_id,source_id),
+      FOREIGN KEY(role,pledge_id) REFERENCES observation(role,event_id),
+      FOREIGN KEY(role,source_id) REFERENCES observation(role,event_id)
+    ) STRICT;`)
 }
 
 function sourceFor(core, role, proposal) {
@@ -43,21 +51,22 @@ function knownPerson(core, role, subject) {
 }
 
 function record(core, role, subject, dimension, claim, source, event, proposal, origin, weight) {
-  return core.run(`INSERT OR IGNORE INTO social_evidence(role,subject,dimension,claim,source_id,learned_from,quote,origin,weight,learned_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`, role, subject, dimension, claim, source.id, event.id, clean(proposal.quote, 600),
-  origin, weight, core.clock()).changes
+  return core.run(`INSERT OR IGNORE INTO social_evidence(role,subject,dimension,claim,source_id,learned_from,quote,origin,weight,learned_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`, role, subject, dimension, claim, source.id, event.id, clean(proposal.quote, 600),
+  origin, weight, core.clock(), fields.includes(dimension) && weight>0 ?
+    timeValue(proposal.expiresAt) ?? core.clock() + 30*86400000 : null).changes
 }
 
 function evidenceFor(core, role, subject, dimension, claim) {
-  return core.rows(`SELECT source_id AS sourceId,learned_from AS learnedFrom,quote,origin,weight,learned_at AS learnedAt
+  return core.rows(`SELECT source_id AS sourceId,learned_from AS learnedFrom,quote,origin,weight,expires_at AS expiresAt,learned_at AS learnedAt
     FROM social_evidence WHERE role=? AND subject=? AND dimension=? AND claim=? ORDER BY seq DESC LIMIT 8`,
   role, subject, dimension, claim)
 }
 
 function mentalModels(core, role, subject, field) {
   const rows = core.rows(`SELECT claim, SUM(MAX(weight,0)) AS supporting, SUM(MAX(-weight,0)) AS opposing, MAX(seq) AS latest
-    FROM social_evidence WHERE role=? AND subject=? AND dimension=? GROUP BY claim
-    ORDER BY (0.5+SUM(MAX(weight,0)))/(1.0+SUM(ABS(weight))) DESC, latest DESC LIMIT 6`, role, subject, field)
+    FROM social_evidence WHERE role=? AND subject=? AND dimension=? AND (expires_at IS NULL OR expires_at>?) GROUP BY claim
+    ORDER BY (0.5+SUM(MAX(weight,0)))/(1.0+SUM(ABS(weight))) DESC, latest DESC LIMIT 6`, role, subject, field, core.clock())
   return rows.map(row => ({
     value: row.claim, confidence: rounded((0.5 + row.supporting) / (1 + row.supporting + row.opposing)),
     active: row.supporting > row.opposing,
@@ -65,9 +74,34 @@ function mentalModels(core, role, subject, field) {
   }))
 }
 
-function projectTrust(core, role, subject) {
-  const votes = core.rows(`SELECT weight FROM social_evidence WHERE role=? AND subject=? AND dimension='trust' ORDER BY seq`, role, subject)
-  return rounded(votes.reduce((level, vote) => clamp(level + vote.weight, 0, 1), 0.5))
+function recordCommitment(core,role,subject,event,proposal) {
+  const context=clean(proposal?.context,120)
+  if (!context || !['kept','broken'].includes(proposal.status)) return 0
+  const pledge=sourceFor(core,role,{sourceId:proposal.pledgeId,quote:proposal.pledgeQuote})
+  const resolution=sourceFor(core,role,proposal)
+  if (![pledge,resolution].every(e=>e?.kind==='message' && e.actorId===subject) ||
+      pledge.id===resolution.id || pledge.at>resolution.at) return 0
+  return core.run(`INSERT OR IGNORE INTO social_commitment
+    (role,subject,context,pledge_id,pledge_quote,source_id,quote,status,learned_from)
+    VALUES(?,?,?,?,?,?,?,?,?)`,role,subject,context,pledge.id,clean(proposal.pledgeQuote,600),
+    resolution.id,clean(proposal.quote,600),proposal.status,event.id).changes
+}
+
+export function relationshipView(core,role,item) {
+  const {subject}=item
+  const commitments=core.rows(`WITH ranked AS (
+      SELECT c.*, row_number() OVER (PARTITION BY pledge_id ORDER BY e.at DESC,c.seq DESC) AS n
+      FROM social_commitment c JOIN event e ON e.id=c.source_id WHERE c.role=? AND c.subject=?
+    ) SELECT context,COUNT(*) AS samples,SUM(status='kept') AS kept
+    FROM ranked WHERE n=1 GROUP BY context ORDER BY MAX(seq) DESC LIMIT 16`,role,subject)
+  const reliability=commitments.map(row=>({...row,estimate:rounded((1+row.kept)/(2+row.samples))}))
+  const current={...item,reliability,hypotheses:{}}
+  for (const field of fields) {
+    const models=mentalModels(core,role,subject,field)
+    current.hypotheses[field]=models
+    current[field==='impression' ? 'text' : field]=models.find(item=>item.active)?.value || ''
+  }
+  return current
 }
 
 export function updateRelationship(core, role, event, item) {
@@ -93,22 +127,13 @@ export function updateRelationship(core, role, event, item) {
     }
     used.add(source.id)
   }
-  const trust = item.trust
-  const evidence = sourceFor(core, role, trust)
-  if (evidence && involves(evidence, subject) && Number.isFinite(trust.delta)) {
-    const weight = clamp(trust.delta, -0.2, 0.2) * strength(trust.confidence)
-    if (weight) added += record(core, role, subject, 'trust', '', evidence, event, trust, 'inferred', weight)
-    used.add(evidence.id)
+  if (recordCommitment(core,role,subject,event,item.commitment)) {
+    added++
+    used.add(observedSource(core,role,item.commitment.pledgeId).id)
+    used.add(observedSource(core,role,item.commitment.sourceId).id)
   }
   if (!added) return
-  const hypotheses = {}
-  const current = { subject, trust: projectTrust(core, role, subject), hypotheses,
-    trustEvidence: evidenceFor(core, role, subject, 'trust', '') }
-  for (const field of fields) {
-    hypotheses[field] = mentalModels(core, role, subject, field)
-    current[field === 'impression' ? 'text' : field] = hypotheses[field].find(item => item.active)?.value || ''
-  }
-  core.put(role, 'relationship', subject, subject, event, current, [...used])
+  core.put(role,'relationship',subject,subject,event,{subject},[...used])
   core.bump(role)
 }
 

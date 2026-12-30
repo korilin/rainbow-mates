@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -24,7 +25,7 @@ test('group members receive individually, can think in silence and keep differen
   assert.deepEqual(w.core.observe(e).observerIds,['dragon','fish'])
   assert.equal(w.core.observe(e).duplicate,true)
   assert.throws(()=>w.core.observe({...e,text:'changed'}),{status:409})
-  assert.deepEqual(w.core.undeliveredMemory('meeting').map(p=>p.role),['dragon','fish'])
+  assert.equal(w.core.one('SELECT count(*) AS n FROM observation').n,2)
   assert.equal(w.core.sceneFor('newcomer','meeting'),null)
   w.core.applyDecision('dragon',w.core.sceneFor('dragon','meeting'),{...listen,episode:'我想进一步了解她的观点',affect:{valence:.4,arousal:.1},importance:4})
   w.core.applyDecision('fish',w.core.sceneFor('fish','meeting'),{participation:'speak',audience:'dragon',reason:'我有个不同的观点',affect:{valence:-.25,arousal:.2}})
@@ -34,21 +35,19 @@ test('group members receive individually, can think in silence and keep differen
   assert.equal(w.core.history('fish','studio')[0].id,'meeting')
   w.reopen()
   assert.equal(w.core.profile('dragon').decisions[0].participation,'listen')
-  const mood=w.core.profile('dragon').affect
-  assert.ok(mood.valence>0)
-  w.clock.now+=12*3600000
-  assert.ok(w.core.profile('dragon').affect.valence<mood.valence)
+  assert.equal(w.core.profile('dragon').affect.valence,0)
+  assert.equal(w.core.profile('fish').affect.valence,0)
 })
 test('a role keeps personally received sources across audience changes and can cite them later',t=>{
   const w=world(t)
   const shared=w.event('shared')
+  const received=[]
+  w.core.onObservation=(role,event)=>received.push([role,event.id])
   w.core.observe(shared,['fish'])
   assert.equal(w.core.sceneFor('dragon','shared'),null)
   w.core.observe(shared,['dragon'])
-  assert.deepEqual(w.core.undeliveredMemory('shared').map(r=>r.role).sort(),['dragon','fish'])
-  w.core.acknowledgeMemory('dragon','shared')
   w.core.observe(shared,['dragon'])
-  assert.deepEqual(w.core.undeliveredMemory('shared').map(r=>r.role),['fish'])
+  assert.deepEqual(received,[['fish','shared'],['dragon','shared']])
   w.core.observe(w.event('correction',privateRoom))
   w.core.observe(w.event('expanded',{observerIds:['dragon','newcomer']}))
   const scene=w.core.sceneFor('dragon','expanded')
@@ -70,6 +69,7 @@ test('identity has persistent versions and growth needs repeated evidence',t=>{
   assert.ok(w.core.contextEpoch('dragon')>before)
   let view
   for (let i=1;i<=3;i++) {
+    w.clock.now+=86400000
     const spoken=w.event('fish'+i,{actorId:'fish',text:'我想验证这项结果。',at:++w.clock.now})
     w.core.observe(spoken)
     const e=w.event('test'+i,{kind:'outcome',actorId:'system',text:'已完成一次验证。',at:++w.clock.now,
@@ -87,7 +87,7 @@ test('identity has persistent versions and growth needs repeated evidence',t=>{
   }
   const state=w.core.context('dragon',view)
   assert.equal(state.habits[0].count,3)
-  assert.ok(state.relationships[0].trust>.7)
+  assert.deepEqual(state.relationships[0].reliability,[])
   assert.equal(state.narrative.length,1)
   const snapshot=join(w.folder,'backup.sqlite')
   w.core.backup(snapshot)
@@ -116,4 +116,40 @@ test('control blocks remain private in drafts, complete replies and broken JSON'
   const full=body+'\n<companion-decision>{"participation":"speak"}</companion-decision>'
   assert.equal(hideCompanionDraft(full),body)
   assert.equal(hideCompanionDraft(body+'\n<companion-decision>{broken}'),body)
+})
+
+test('ingress atomically records every recipient or rolls back all observations',t=>{
+  const {core,event}=world(t)
+  core.db.exec('CREATE TABLE hook(role TEXT PRIMARY KEY)')
+  core.onObservation=role=>{
+    assert.ok(core.db.isTransaction)
+    core.run('INSERT INTO hook VALUES(?)',role)
+    if (role==='fish') throw new Error('capture failed')
+  }
+  assert.throws(()=>core.observe(event('failure')),/capture failed/)
+  for (const table of ['hook','event','observation']) assert.equal(core.one('SELECT count(*) AS n FROM '+table).n,0)
+})
+
+test('working memory keeps a long-distance explicit reference without importing an unseen message',t=>{
+  const {core,event,clock}=world(t)
+  core.observe(event('old',{text:'功能A'}),['dragon'])
+  for (let n=0;n<40;n++) core.observe(event('filler'+n,{at:++clock.now,text:'x'.repeat(1200)}))
+  core.observe(event('new',{text:'计划周五上线。',at:++clock.now,replyToId:'old'}))
+  const view=role=>core.context(role,core.sceneFor(role,'new')).workingMemory
+  assert.ok(view('dragon').some(m=>m.id==='old'))
+  assert.ok(!view('fish').some(m=>m.id==='old'))
+})
+
+test('a previous database is refused before schema writes',t=>{
+  const folder=mkdtempSync(join(tmpdir(),'incompatible-role-'))
+  t.after(()=>rmSync(folder,{recursive:true,force:true}))
+  const filename=join(folder,'social.sqlite')
+  const old=new DatabaseSync(filename)
+  old.exec('CREATE TABLE decision(role, valence, arousal)')
+  old.close()
+  assert.throws(()=>new CompanionCore({filename}),/版本不匹配/)
+  const check=new DatabaseSync(filename,{readOnly:true})
+  assert.equal(check.prepare('PRAGMA user_version').get().user_version,0)
+  assert.equal(check.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get().n,1)
+  check.close()
 })

@@ -25,7 +25,7 @@ export class LifeScheduler {
       CREATE TABLE IF NOT EXISTS life_clock(role TEXT PRIMARY KEY,next_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS life_wake(
         id TEXT PRIMARY KEY, role TEXT NOT NULL, at INTEGER NOT NULL, due INTEGER NOT NULL,
-        action_id TEXT, source TEXT, snapshot TEXT, draft TEXT, memory_pending INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+        action_id TEXT, source TEXT, snapshot TEXT, draft TEXT, state TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
         lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0, finished INTEGER, result TEXT, reason TEXT
       );
       CREATE INDEX IF NOT EXISTS life_ready ON life_wake(state,due,lease_until);
@@ -190,20 +190,9 @@ export class LifeScheduler {
     if (this.closed) return
     const now = this.clock()
     this.enroll(now)
-    // The enacted choice is already durable in social.sqlite. A separate
-    // acknowledgement permits idempotent recovery of memory-use receipts.
-    for (const row of this.core.rows("SELECT id,role FROM life_wake WHERE memory_pending=1 AND due<=? LIMIT 32",now)) {
-      try {
-        this.service.deliberation.committed(row.role,row.id,true)
-        this.core.run('UPDATE life_wake SET memory_pending=0 WHERE id=?',row.id)
-      } catch (error) {
-        this.core.run('UPDATE life_wake SET due=? WHERE id=?',now+minute,row.id)
-        this.service.memory.issue('context',error)
-      }
-    }
     this.core.run("UPDATE life_wake SET lease_until=? WHERE lease=? AND state='waiting' AND lease_until>?",
       now+lease,this.channels.worker,now)
-    const enabled=this.service.roles().filter(r=>r.model && !this.service.waitingWorker?.(r.id) && this.awake(r.id,now))
+    const enabled=this.service.roles().filter(r=>r.model && this.awake(r.id,now))
     if (!enabled.length) return
     const rows = this.core.rows(`SELECT * FROM life_wake w WHERE state='waiting' AND due<=? AND lease_until<=?
       AND NOT EXISTS(SELECT 1 FROM life_wake held WHERE held.role=w.role AND held.lease_until>?)
@@ -212,6 +201,8 @@ export class LifeScheduler {
       ORDER BY due,at,id LIMIT 32`, now,now,now,JSON.stringify(enabled.map(r=>r.id)),
       JSON.stringify(enabled.filter(r=>this.core.identity(r.id).routineEnabled).map(r=>r.id)))
     for (const row of rows) {
+      // An accepted reminder already contains the exact message, room and requester.
+      if (this.service.waitingWorker?.(row.role) && !(row.action_id && this.context(row)?.reminder)) continue
       if (this.active.size>=2) break
       if (this.active.has(row.role) || this.channels.active.has('chat:'+row.role)) continue
       if (!this.core.run(`UPDATE life_wake SET lease=?,lease_until=? WHERE id=? AND state='waiting' AND lease_until<=?
@@ -310,8 +301,8 @@ export class LifeScheduler {
       else this.core.run("UPDATE action SET status=?,finished_at=? WHERE id=? AND status='pending' AND due_at=?",
         completed?'delivered':'cancelled',now,row.action_id,row.at)
     } else this.core.run('UPDATE life_clock SET next_at=? WHERE role=?',later(nextAt,now),row.role)
-    this.core.run("UPDATE life_wake SET state='done',draft=NULL,memory_pending=?,due=?,result=?,reason=?,finished=?,lease=NULL,lease_until=0 WHERE id=?",
-      this.service.memory && outward.has(result)?1:0,now,result,reason,now,row.id)
+    this.core.run("UPDATE life_wake SET state='done',draft=NULL,due=?,result=?,reason=?,finished=?,lease=NULL,lease_until=0 WHERE id=?",
+      now,result,reason,now,row.id)
     return {completed,retry}
   }
 

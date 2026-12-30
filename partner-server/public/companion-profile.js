@@ -12,6 +12,8 @@ const number = value => Number.isFinite(value) ? String(Math.round(value * 100) 
 const percent = value => Number.isFinite(value) ? Math.round(value * 100) + '%' : ''
 const traitNames = { sociability: '社交倾向', openness: '开放性', persistence: '坚持性' }
 const needNames = { connection: '联结', curiosity: '探索', rest: '休息', duty: '履约' }
+const impactNames = { threat:'压力', benefit:'积极影响', neutral:'中性影响' }
+const strengths = { none:'无',low:'低',medium:'中',high:'高' }
 const mentalFields = { belief:'判断', desire:'愿望', intention:'意图', emotion:'情绪', impression:'印象' }
 const lines = text => text.split('\n').map(line => line.trim()).filter(Boolean)
 const values = (...parts) => parts.filter(x => typeof x === 'string' && x).join(' · ')
@@ -51,6 +53,29 @@ function evidenceList(title, rows, describe, open) {
   return section
 }
 
+export function describeImpact(row) {
+  const { appraisal, before, after } = row
+  const changes = Object.entries(needNames)
+    .filter(([key]) => before[key] !== after[key])
+    .map(([key,name]) => name + ' ' + percent(before[key]) + ' → ' + percent(after[key]))
+  return {
+    title: values(impactNames[appraisal.impact], '强度' + strengths[appraisal.intensity],
+      row.supersededBy && '已撤销'),
+    detail: values(when(row.at), '效价 ' + number(before.valence) + ' → ' + number(after.valence),
+      '唤醒度 ' + number(before.arousal) + ' → ' + number(after.arousal), ...changes,
+      row.repetitions > 0 && '相同情境重复 ' + row.repetitions + ' 次',
+      row.supersededBy && '更正来源 ' + row.supersededBy)
+  }
+}
+
+export function describeReliability(row) {
+  return {
+    title: values(label(row.subject),row.context),
+    detail: values('本人报告履约 ' + row.kept + ' 次', '失约 ' + (row.samples-row.kept) + ' 次',
+      '按 ' + row.samples + ' 个承诺估计履约率 ' + percent(row.estimate))
+  }
+}
+
 function renderProfile(profile) {
   const status = node('div', undefined, 'affect-line')
   status.append(node('strong', '当前情绪'), node('span', '效价 ' + number(profile.cognition.affect.valence)),
@@ -75,9 +100,12 @@ function renderProfile(profile) {
   }
   const hypotheses = profile.relationships.flatMap(row => Object.entries(row.hypotheses ?? {}).flatMap(([field, items]) =>
     items.map(item => ({subject: row.subject,field,...item}))))
+  const reliability = profile.relationships.flatMap(row => row.reliability.map(item=>({ subject:row.subject,...item })))
   const sections = [
+    ['情绪与需求变化', profile.impacts.map(row=>({...row, sourceIds:row.appraisal.support})), describeImpact],
+    ['分事项履约记录', reliability, describeReliability],
     ['人格倾向', Object.entries(development.traits).map(([key,data])=>({key,...data})), row => ({
-      title: traitNames[row.key], detail: values('初始 ' + percent(row.baseline), '当前 ' + percent(row.value), row.samples + ' 次独立结果') })],
+      title: traitNames[row.key], detail: '设定值 ' + percent(row.baseline) })],
     ['能力判断', development.capabilities, row => ({ title: values(label(row.kind),row.skill,row.topic), detail: values('预期把握 ' + percent(row.estimate),
       row.samples + ' 次独立行动',row.sources.map(source=>label(source.domain)+' '+source.outcomeId).join('、'),when(row.at)) })],
     ['后天行动偏好', development.preferences, row => ({title: values(row.topic,row.skill,label(row.kind)),detail: values('再次选择倾向 ' + percent(row.confidence),
@@ -85,13 +113,13 @@ function renderProfile(profile) {
     ['行动预期', cognition.predictions, row => ({title:values(label(row.kind),row.expectation),detail: values('预期概率 ' + percent(row.predicted),
       row.outcome ? label(row.outcome) : '等待反馈',row.outcomeId && '结果来源 ' + row.outcomeId)})],
     ['反馈后的修正', development.history, row => ({title:values(label(row.domain),label(row.status)),detail:values(row.observation,
-      row.reporter && '报告者 ' + row.reporter, row.changes.effective ? '能力估计 ' + percent(row.changes.estimateBefore) + ' → ' + percent(row.changes.estimateAfter) : '已存在优先级更高的结果',
+      row.reporter && '报告者 ' + row.reporter, row.changes.effective ? '能力估计 ' + percent(row.changes.estimateBefore) + ' → ' + percent(row.changes.estimateAfter) : '本条未改变能力估计',
       '原决定 ' + row.choiceEventId, '结果来源 ' + row.sourceId,when(row.at))})],
     ['社会判断与反证',hypotheses,row=>({title:values(label(row.subject),mentalFields[row.field],row.value),detail:values(row.active?'暂定采纳':'已受反证',
       '置信度 ' + percent(row.confidence),row.evidence.map(item=>values(item.weight<0?'反证':'支持',label(item.origin),'「' + item.quote + '」',item.sourceId)).join(' / '))})],
     ['我的记忆', profile.memories, row => ({ title: row.body, detail: values('版本 ' + row.version, (row.sources || []).map(source => values(source.speakerName || source.speaker, when(source.at), source.id)).join('、')) })],
     ['对他人的理解', profile.relationships, row => ({ title: values(label(row.subject), row.text),
-      detail: values(Number.isFinite(row.trust) && '信任 ' + number(row.trust), row.belief && '判断 ' + row.belief,
+      detail: values(row.belief && '判断 ' + row.belief,
         row.desire && '愿望 ' + row.desire, row.intention && '意图 ' + row.intention, row.emotion && '情绪 ' + row.emotion) })],
     ['兴趣与承诺', profile.goals, row => ({ title: row.text, detail: values(label(row.kind), label(row.status), when(row.dueAt) && '到期 ' + when(row.dueAt)) })],
     ['形成的习惯', profile.habits, row => ({ title: row.text, detail: values(row.active ? '习惯已形成' : '观察中', '强度 ' + percent(row.strength), '支持 ' + row.supporting + ' 次', '反证 ' + row.opposing + ' 次', when(row.at)) })],

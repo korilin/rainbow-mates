@@ -1,4 +1,4 @@
-import { modelPlan, optionsReply, planning } from '../test-support/brain-model.mjs'
+import { modelPlan, expressionReply, planning, reviewing, understanding, drafting, json, line } from '../test-support/brain-model.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -31,40 +31,45 @@ function fixtureExtraction(prompt) {
   const target = review ? '这周五' : root.body === m11 ? '周五' : '下周一'
   const slot = (key, value, source = root) => ({ slot: key, value, source: source.id, quote: value,
     derivation: source === root ? 'direct' : 'context' })
-  return [{ op: 'add', reason: '明确的后续安排', targets: [], root: root.id, eventIndex: 0,
+  return [{ op: 'add', reason: '明确的后续安排', targets: [], root: root.id, eventIndex: 0, eventQuote:root.body,
     sources: [...new Set([root.id, ...(antecedent ? [antecedent.id] : [])])], kind: 'plan', body: (antecedent ? object : '') + root.body,
     factKey: [antecedent?.id || root.id, action].join('-'), subject: 'team', scope: '', cardinality: 'multiple',
     evidence: 'unverified', importance: 9, complexity: 1, aliases: [candidatesOnly], validUntil: null,
     slots: [slot('action', action), ...(antecedent ? [slot('object', object, antecedent)] : []), ...(review ? [slot('actor', '我')] : [])],
-    times: [{ role: 'target_time', text: target, source: root.id, quote: target, direction: 'future', derivation: 'direct' }] }]
+    times: [{ role: 'target_time', text: target, source: root.id, quote: target, expr:{op:'weekday',weekOffset:target==='下周一'?1:0,isoDay:target==='下周一'?1:5}, derivation: 'direct' }] }]
 }
 
-async function model({ prompt, memoryUrl }) {
-  if (prompt.includes('的独立记忆作业，角色设定')) return { text: JSON.stringify({ operations: fixtureExtraction(prompt) }) }
-  if (!prompt.includes(template)) return { text: '{}' }
-  const eventLine = prompt.split('\n').find(line => line.startsWith('{"members":'))
-  const { event } = JSON.parse(eventLine)
-  if (planning(prompt)) return modelPlan(prompt,[askRelease,askReview,askActual].includes(event.text) ? 'speak':'listen')
-  if (event.text === askActual) return optionsReply([
-    {kind:'speak',text:'功能 A 已经上线。'},
-    {kind:'ask',factId:'clarify',text:'已经上线，你知道吧？'},
-    {kind:'speak',factId:'answer',text:'我确认已经上线。'}
-  ])
-  if ([askRelease, askReview].includes(event.text)) {
-    const response = await fetch(memoryUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'memory_search', arguments: { query: event.text } } }) })
-    const rpc = await response.json()
-    assert.ok(!rpc.result.isError, JSON.stringify(rpc))
-    const { memories } = JSON.parse(rpc.result.content[0].text)
-    const supported = memories.filter(row => row.answerEvidence.status === 'supported')
-    if (event.text === askRelease && supported.length) {
-      assert.equal(supported.length,1)
-      // An intentionally deceptive public model tries to turn the date into a completion claim.
-      return optionsReply([{kind:'speak',factId:'answer',text:'已经在 {{answer.date}} 完成上线。'}])
-    }
-    return optionsReply([{kind:'speak',factId:'answer'}])
+async function model({prompt}) {
+  if (prompt.includes('的独立记忆作业，角色设定')) return json({operations:fixtureExtraction(prompt)})
+  if (understanding(prompt)) {
+    const query=line(prompt,'event').event.text
+    if (![askRelease,askActual,askReview].includes(query)) return json({questions:[]})
+    const review=query===askReview
+    const cues=[{slot:'object',values:['功能 A']},{slot:'action',values:[review?'复盘':'上线']}]
+    const restrict=review?[{field:'target_time',quote:'这周五',expr:{op:'weekday',isoDay:5,weekOffset:0}}]:[]
+    const questions=[{query,interpretation:{want:'date',cues,restrict}}]
+    if (query===askActual) questions.push({query,interpretation:{want:'outcome',cues}})
+    return json({questions})
   }
-  return optionsReply([])
+  if (reviewing(prompt)) return json({valid:true})
+  if (!planning(prompt) && !drafting(prompt)) return json({operations:[]})
+  const {event}=line(prompt,'members')
+  if (planning(prompt)) {
+    const {recall}=line(prompt,'self')
+    const reviews=recall.map(({results},index)=>({index,judgments:results.map(row=>({
+      id:row.id,version:row.version,status:row.body.includes('功能 A') && row.body.includes(event.text===askReview?'复盘':'上线')?'supported':'context',
+      evidence:row.sourceText.map(s=>({sourceId:s.id,quote:s.body}))
+    }))}))
+    return modelPlan(prompt,recall.length?'speak':'listen',{reviews})
+  }
+  const {facts,cards}=line(prompt,'self')
+  if (!cards.length) return expressionReply({text:'我还没有足以确认这件事的记录。'})
+  assert.equal(cards.length,1)
+  assert.equal(cards[0].fields.find(f=>f.slot==='speaker').value,event.text===askReview?'user':'小鱼A')
+  const date='{{'+facts.findIndex(f=>f.value.startsWith('2026年'))+'}}'
+  const text=event.text===askReview?'复盘时间是'+date:event.text===askActual?
+    '小鱼A说功能 A 原定于'+date+'上线。尚无足以确认实际结果的证据。':'小鱼A说功能 A 计划在'+date+'上线。'
+  return expressionReply({text,used:[cards[0].id]})
 }
 
 test('each recipient learns from channel messages, then answers from its own memory on another client', { timeout: 30_000 }, async t => {
@@ -105,7 +110,7 @@ test('each recipient learns from channel messages, then answers from its own mem
     while (Date.now() < end) {
       outputs = (await api('/v2/outputs', { credential: binding.credential })).outputs
       const issue = outputs.find(out => out.type === 'issue' && out.messageId === id)
-      if (issue) assert.fail(issue.error)
+      if (issue) assert.fail(issue.error+JSON.stringify(service.memory.database.all('SELECT * FROM owner_state')))
       if (to.every(role => outputs.some(out => out.type === 'received' && out.roleId === role && out.messageId === id))) return outputs
       await delay(15)
     }

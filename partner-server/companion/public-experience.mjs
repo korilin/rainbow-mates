@@ -159,3 +159,39 @@ export function visibleExperience(core, role, scene, learnedPreferences) {
   }
   return { preferences, practicedSkills: [...practiced.values()].slice(0, 10), habits, narrative }
 }
+
+export function publicSelf(service, role, scene, state) {
+  const core = service.companion
+  const { identity, affect, drives, development } = state ?? service.brain.context(role.id)
+  const changes = development.history
+    .filter((item) => item.changes.effective)
+    .slice(0, 6)
+    .map((item) => {
+      const change = {
+        activity: item.domain,
+        outcome: item.status,
+        before: item.changes.estimateBefore,
+        after: item.changes.estimateAfter
+      }
+      if (item.domain === 'social' && core.mayDiscloseEvent(role.id, item.sourceId, scene)) {
+        const source = core.eventFor(role.id, item.sourceId)
+        change.evidence = { sourceId: source.id, quote: item.observation }
+      }
+      return change
+    })
+  return {
+    roleId: role.id,
+    name: role.name,
+    personality: role.personality,
+    selfDescription: identity.selfDescription,
+    principles: identity.principles,
+    interests: identity.interests,
+    longTermGoals: identity.publicLongTermGoals ?? [],
+    learned: visibleExperience(core, role.id, scene, development.preferences),
+    affect,
+    drives:{connection:drives.connection,curiosity:drives.curiosity,rest:drives.rest,duty:drives.duty},
+    traits: development.traits,
+    capabilities: development.activities.map(({ kind, samples, estimate }) => ({ kind, samples, estimate })),
+    changes:changes.filter(change=>change.evidence)
+  }
+}
