@@ -306,9 +306,10 @@ export class Channels {
   }
 
   authenticate(value) {
-    const [channelId, actorId, actorName, registration] = this.verifyScope(value,'session')
+    const [channelId, actorId, actorName, registration, deviceId] = this.verifyScope(value,'session')
+    if(deviceId) check(this.fleet?.active(deviceId),'设备授权已撤销。',401)
     check(typeof registration==='string','原连接登记不存在，请重新绑定。',401)
-    return this.currentActor(channelId, actorId, actorName, registration)
+    return {...this.currentActor(channelId, actorId, actorName, registration),...(deviceId && {deviceId})}
   }
 
   currentActor(channelId, actorId, actorName, registration) {
@@ -436,6 +437,7 @@ export class Channels {
     }
     const references = input.references ?? []
     check(Array.isArray(references) && references.length <= 8 && encode(references).length <= 48000, '引用过多。')
+    if(this.files) for(const ref of references) this.files.check(ref)
     const text = messageText(input.text)
     const inlineReferences = input.inlineReferences ?? []
     check(
@@ -735,7 +737,7 @@ export class Channels {
         this.core.run("UPDATE channel_receipt SET state='archived' WHERE seq=?", job.seq)
         continue
       }
-      if (this.active.has('chat:' + job.role)) continue
+      if (this.service.waitingWorker?.(job.role) || this.active.has('chat:' + job.role)) continue
       const claimed = this.core.transaction(() => {
         if (job.paced && this.core.one('SELECT 1 FROM channel_peer_clock WHERE role=? AND next_at>?',job.role,now)) return false
         const lease = this.core.run(`UPDATE channel_receipt SET lease=?,lease_until=? WHERE seq=? AND state='pending'
@@ -752,6 +754,10 @@ export class Channels {
           await this.decide(job, entry)
         } catch (error) {
           if (this.closed) return
+          if (error.code==='WAITING_WORKER') {
+            this.core.run("UPDATE channel_receipt SET due=?,lease=NULL,lease_until=0 WHERE seq=? AND lease=? AND state='pending'",this.service.clock()+5000,job.seq,this.worker)
+            return
+          }
           if (error.code === 'MEMORY_PENDING') {
             // Filed observations are processing independently. The question remains a live receipt.
             const due = Math.max(this.service.clock()+1000,error.retryAt || 0)
@@ -766,7 +772,7 @@ export class Channels {
             return
           }
           const tries = job.tries + 1
-          const failed=tries>=2 || error.code==="INFERENCE_STOPPED"
+          const failed=tries>=2 || ["INFERENCE_STOPPED","INFERENCE_UNCERTAIN"].includes(error.code)
           const due = this.service.clock() + Math.min(600_000, 1000 * 2 ** Math.min(tries, 10))
           const reason = String(error.message || error).slice(0, 500)
           this.core.transaction(() => {
@@ -1075,6 +1081,9 @@ export class Channels {
   applyTask(job, msg, action) {
     const cfg = msg.channel
     const current = this.channel(cfg.id)
+    if(this.fleet && (msg.actorId!=='user'||this.service.clock()-msg.at>600000) &&
+       (action.access==='write'||action.kind!=='start'))
+      return this.rejectWork(job,msg,'改变设备状态需要当前用户授权。',true)
     if (current.cwd !== cfg.cwd || !this.canAct(job.role, msg, current)) return this.rejectWork(job,msg,'工作区、成员或披露范围已变化。')
     const choiceEventId=job.choiceEventId ?? job.message
     if (this.core.one('SELECT 1 FROM channel_work_receipt WHERE role=? AND choice_event=?',job.role,choiceEventId)) return true
@@ -1225,6 +1234,7 @@ export class Channels {
         })
         continue
       }
+      if(this.service.waitingWorker?.(task.role,config.cwd,task.session)) continue
       const attribution=this.core.transaction(()=>{
         const claimed=this.core.run(`UPDATE channel_task SET status='running',lease=?,lease_until=? WHERE id=? AND version=? AND status='queued'
           AND NOT EXISTS(SELECT 1 FROM channel_task held WHERE held.status='running' AND (held.role=? OR ?=1 OR json_extract(held.config,'$.writeAccess')=1))`,
@@ -1308,6 +1318,12 @@ export class Channels {
       this.core.transaction(()=>{
         const current=this.taskLease(task.id)
         if (!current) return
+        if(error.code==='WAITING_WORKER') {
+          this.core.run("UPDATE channel_task SET status='queued',lease=NULL,lease_until=0 WHERE id=?",task.id)
+          this.finishAttempt(entry.attribution,'interrupted',null,'等待执行节点')
+          this.taskOutput(task.id)
+          return
+        }
         const reason=String(error.message).slice(0,2000)
         const point=checkpoint('error',{error:reason})
         this.core.run('UPDATE channel_task SET status=?,checkpoint=?,error=?,lease=NULL,lease_until=0 WHERE id=?',

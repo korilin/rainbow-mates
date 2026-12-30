@@ -1,0 +1,31 @@
+[Unit]
+Description=Rainbow Mates Partner Server
+After=network.target
+[Service]
+User=rainbow
+Group=rainbow
+StateDirectory=rainbow
+StateDirectoryMode=0700
+WorkingDirectory=/opt/rainbow/current
+EnvironmentFile=/etc/rainbow/partner.env
+Environment=RAINBOW_CLOUD=1 PARTNER_DATA_DIR=/var/lib/rainbow PARTNER_HOST=127.0.0.1 PARTNER_PORT=47821
+ExecStart=/opt/rainbow/node-v24.24.0/bin/node --max-old-space-size=192 partner-server/server.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+MemoryHigh=256M
+MemoryMax=384M
+TasksMax=96
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+[Install]
+WantedBy=multi-user.target

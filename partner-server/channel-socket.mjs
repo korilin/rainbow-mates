@@ -5,6 +5,10 @@ import { WebSocketServer } from 'ws'
 export function channelSockets(http, channels) {
   const server = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false })
   http.on('upgrade', (req, socket, head) => {
+    if(req.url==='/v3/agent' && channels.fleet && !req.headers.origin) {
+      const agents=channels.fleet.sockets
+      return agents.handleUpgrade(req,socket,head,ws=>agents.emit('connection',ws))
+    }
     if (req.url !== '/v2/connect') return socket.destroy()
     try {
       if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return socket.destroy()
@@ -16,6 +20,8 @@ export function channelSockets(http, channels) {
   server.on('connection', (ws) => {
     const timeout = setTimeout(() => ws.close(1008, 'auth required'), 5000)
     let channel, credential, after
+    const revoke=id=>{if(channel?.deviceId===id) ws.close(1008,'revoked')}
+    channels.events.on('revoke',revoke)
     const send = (frame) => {
       if (ws.readyState !== ws.OPEN) return false
       if (ws.bufferedAmount > 4 * 1024 * 1024) {
@@ -70,6 +76,7 @@ export function channelSockets(http, channels) {
     ws.on('error', () => ws.terminate())
     ws.on('close', () => {
       clearTimeout(timeout)
+      channels.events.off('revoke',revoke)
       if (channel) channels.events.off(channel.id, publish)
     })
   })

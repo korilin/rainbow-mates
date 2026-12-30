@@ -77,6 +77,25 @@ test('desktop broadcasts speech to every member, streams the resulting peer repl
   assert.equal(channels.core.one('SELECT COUNT(*) n FROM decision').n, 3)
 })
 
+test('没有工作区的设备任务按来源会话记录回执', async t => {
+  const {app,service,channels}=await setup(t,async opt=>{
+    if (opt.prompt.includes('在本任务会话执行已授权工作')) {
+      assert.equal(opt.cwd,'')
+      opt.onDelivered('remote-task')
+      opt.onToolResult('service-status',{status:'completed'})
+      return {text:'运行中',sessionId:'remote-task'}
+    }
+    return modelReply(opt.prompt,opt.type==='codex'?
+      {kind:'work',action:{kind:'start',access:'read',instructions:'查状态',title:'服务状态'}}:{kind:'listen'})
+  })
+  service.workingDirectory=()=>'' // Remote tasks can use devices with no filesystem grant.
+  await app.send({threadId:'clubroom',text:'查一下设备状态页',clientMessageId:'check-service'})
+  const outcome=await until(()=>channels.core.one("SELECT payload FROM event WHERE json_extract(payload,'$.outcome.domain')='tool'"))
+  const event=JSON.parse(outcome.payload)
+  assert.ok(event.spaceName)
+  assert.equal(event.spaceId,JSON.parse(channels.core.one("SELECT payload FROM event WHERE json_extract(payload,'$.kind')='message' LIMIT 1").payload).spaceId)
+})
+
 test('a chat can silently update its server task after the desktop disconnects; backup restores outputs and revisions', async (t) => {
   let finish, taskId
   const steered = []

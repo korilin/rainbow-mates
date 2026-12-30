@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { dirname, join } from 'node:path'
 import { DEFAULT_THREAD_GROUP, DIRECT_THREAD_GROUP } from '../shared/thread-groups.mjs'
 
 export function seed() {
   return {
-    version: 2,
+    version: 3,
     localProfileId: randomUUID(),
     settings: {},
     roomRetirements: [],
@@ -23,20 +24,84 @@ export function seed() {
   }
 }
 
+// A channel's projection, delivery cursor and outbox must become durable together.
+// Compare serialized rows before writing so a new output never rewrites old messages.
 export class Store {
   constructor(filename) {
-    this.filename = filename
-    this.value = existsSync(filename) ? JSON.parse(readFileSync(filename, 'utf8')) : seed()
-    if (this.value.version !== 2) throw new Error('本地会话数据版本不受支持。')
-    if (!existsSync(filename)) this.save(this.value)
+    mkdirSync(dirname(filename), { recursive: true, mode: 0o700 })
+    if (filename !== ':memory:') this.attachmentRoot = join(realpathSync(dirname(filename)), 'attachments')
+    this.db = new DatabaseSync(filename)
+    if (filename !== ':memory:') chmodSync(filename, 0o600)
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
+      PRAGMA busy_timeout=3000;
+      CREATE TABLE IF NOT EXISTS projection (
+        kind TEXT NOT NULL, owner TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+        data TEXT NOT NULL, PRIMARY KEY (kind,owner,id)
+      ) WITHOUT ROWID;
+      PRAGMA secure_delete=ON;
+      CREATE TABLE IF NOT EXISTS device_login (
+        id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, token TEXT NOT NULL
+      );
+    `)
+    this.write = this.db.prepare('INSERT OR REPLACE INTO projection VALUES (?,?,?,?,?)')
+    this.remove = this.db.prepare('DELETE FROM projection WHERE kind=? AND owner=? AND id=?')
+    this.rows = new Map()
+    const threads = new Map()
+    for (const { kind, owner, id, position, data } of this.db.prepare(
+      "SELECT * FROM projection ORDER BY CASE kind WHEN 'state' THEN 0 WHEN 'room' THEN 1 ELSE 2 END, position"
+    ).iterate()) {
+      const item = JSON.parse(data)
+      this.rows.set(JSON.stringify([kind,owner,id]), {position,data})
+      if (kind === 'state') this.value = { ...item, threads: [], outbox: [] }
+      else if (kind === 'room') {
+        const thread = { ...item, messages: [], tasks: [] }
+        this.value.threads.push(thread)
+        threads.set(id, thread)
+      } else if (kind === 'outbox') this.value.outbox.push(item)
+      else threads.get(owner)[kind].push(item)
+    }
+    if (!this.value) this.save(seed())
+    if (this.value.version !== 3) throw new Error('本地会话数据版本不受支持。')
+    const record = this.db.prepare('SELECT endpoint,token FROM device_login WHERE id=1').get()
+    if (record && record.endpoint === this.value.settings.partnerUrl)
+      this.value.settings.partnerApiKey = record.token
   }
 
   save(value) {
-    mkdirSync(dirname(this.filename), { recursive: true })
-    const temp = this.filename + '.' + randomUUID() + '.tmp'
-    writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
-    renameSync(temp, this.filename)
-    this.value = value
+    const { threads, outbox, settings, ...meta } = value
+    const next = new Map()
+    const add = (kind, owner, id, position, item) => {
+      const key = JSON.stringify([kind,owner,id])
+      const data = JSON.stringify(item)
+      const old = this.rows.get(key)
+      if (old?.position !== position || old.data !== data)
+        this.write.run(kind, owner, id, position, data)
+      next.set(key, {position,data})
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const {partnerApiKey, ...plain} = settings
+      if (partnerApiKey !== this.value?.settings.partnerApiKey || settings.partnerUrl !== this.value?.settings.partnerUrl) {
+        if (!partnerApiKey) this.db.exec('DELETE FROM device_login')
+        else this.db.prepare('INSERT OR REPLACE INTO device_login VALUES(1,?,?)').run(settings.partnerUrl || '',partnerApiKey)
+      }
+      add('state','','',0,{ ...meta, settings: plain })
+      threads.forEach(({messages, tasks, ...room}, index) => {
+        add('room','',room.id,index,room)
+        messages.forEach((item,i) => add('messages',room.id,item.id,i,item))
+        tasks?.forEach((item,i) => add('tasks',room.id,item.id,i,item))
+      })
+      outbox?.forEach((item,i) => add('outbox',item.server,item.key,i,item))
+      for (const key of this.rows.keys()) if (!next.has(key)) this.remove.run(...JSON.parse(key))
+      this.db.exec('COMMIT')
+      this.rows = next
+      this.value = value
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   mutate(change) {
@@ -45,4 +110,6 @@ export class Store {
     this.save(next)
     return result
   }
+
+  close() { this.db.close() }
 }

@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+case "${1:-}" in agent|client) ;; *) echo 'pair-code agent|client' >&2; exit 2;; esac
+source /etc/rainbow/partner.env
+printf 'header = "Authorization: Bearer %s"\n' "$PARTNER_API_KEY" |
+curl -fsS --config - -H 'Content-Type: application/json' -d "{\"kind\":\"$1\"}" http://127.0.0.1:47821/v3/pair-code |
+python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])'

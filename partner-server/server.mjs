@@ -4,6 +4,9 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { PartnerError, PartnerService } from './service.mjs'
+import { Files } from './files.mjs'
+import { Fleet } from './fleet.mjs'
+import { Directory } from './directory.mjs'
 import { Channels } from './channels.mjs'
 import { channelSockets } from './channel-socket.mjs'
 import { exportBackup } from './backup.mjs'
@@ -60,17 +63,34 @@ async function input(request) {
   throw new PartnerError('请求 JSON 格式无效。')
 }
 
-export function createPartnerServer({ apiKey, serviceOptions, service } = {}) {
+export function createPartnerServer({ apiKey, serviceOptions, service, cloud=false } = {}) {
   if (typeof apiKey !== 'string' || !apiKey || apiKey.length > 512 || /[^\x21-\x7e]/u.test(apiKey)) {
     throw new Error('请设置有效的 PARTNER_API_KEY。')
   }
-  service ||= new PartnerService(serviceOptions)
+  const fleet=cloud?new Fleet():null
+  service ||= new PartnerService(cloud?{...serviceOptions,remote:fleet}:serviceOptions)
   const channels = new Channels(service,apiKey)
+  fleet?.init(service,channels)
+  channels.fleet=fleet
+  if(fleet) channels.files=new Files(service,fleet)
+  const directory=fleet?new Directory(fleet):null
   const expected = digest('Bearer ' + apiKey)
   const http = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (request, response) => {
     try {
       const { method, url } = request
       const { pathname: path, searchParams } = new URL(url, 'http://localhost')
+      const bearer=(request.headers.authorization || '').replace(/^Bearer /u,'')
+      const admin=!request.headers["x-rainbow-ingress"] && timingSafeEqual(digest(request.headers.authorization || ''), expected)
+      if(fleet && path.startsWith('/v3/')) {
+        if(path==='/v3/pair' && method==='POST') return json(response,200,fleet.pair(await input(request)))
+        const device=admin && method==='POST' && path==='/v3/pair-code' ? null : fleet.auth(bearer,'client')
+        const file=/^\/v3\/files\/([a-f0-9]{64})$/.exec(path)
+        if(file && method==='PUT') return json(response,200,await channels.files.upload(request,device,file[1]))
+        if(file && method==='GET') return await channels.files.download(file[1],response)
+        const body=method==='GET'||!request.headers['content-length']&&!request.headers['transfer-encoding']||request.headers['content-length']==='0'?{}:await input(request)
+        if(device) fleet.auth(bearer,'client')
+        return json(response,200,await directory.route(method,path,searchParams,body,device))
+      }
       const asset = staticFiles.get(path)
       if ((method === 'GET' || method === 'HEAD') && asset) {
         const [file, type] = asset
@@ -93,7 +113,23 @@ export function createPartnerServer({ apiKey, serviceOptions, service } = {}) {
         return json(response,404,{error:'接口不存在。'})
       }
       if (!path.startsWith('/v1/') && !registration) return json(response, 404, { error: '接口不存在。' })
-      if (!timingSafeEqual(digest(request.headers.authorization || ''), expected)) {
+      if(fleet && !admin) {
+        const device=fleet.auth(bearer,'client')
+        if(method==='GET' && path==='/v1/state') return json(response,200,service.state())
+        if(method!=='POST'||!registration) return json(response,403,{error:'仅限管理员。'})
+        const body=await input(request)
+        fleet.auth(bearer,'client')
+        if(path==='/v2/channels') return json(response,200,directory.bind(body,device))
+        if(path==='/v2/channel-deliveries') return json(response,202,channels.deliver(body))
+        if(path==='/v2/channel-versions') {
+          const room=directory.get(body.spaceId)
+          if(!room) throw new PartnerError('会话不存在。',404)
+          return json(response,200,channels.binding({...body,clientId:directory.clientId,actorId:'user',humanIds:['user'],
+            writeAccess:false,acceptanceChecks:[],cwd:'',disclosure:'public'},{activate:false}))
+        }
+        return json(response,403,{error:'请通过会话目录管理房间。'})
+      }
+      if (!admin) {
         request.resume()
         return json(response, 401, { error: 'API key 无效。' }, { 'WWW-Authenticate': 'Bearer' })
       }
@@ -119,10 +155,13 @@ export function createPartnerServer({ apiKey, serviceOptions, service } = {}) {
       if (method === 'GET' && path === '/v1/settings') return json(response, 200, service.settings())
       if (method === 'PATCH' && path === '/v1/settings') return json(response, 200, service.saveSettings(await input(request)))
       if (method === 'POST' && path === '/v1/backup') {
-        const archive = await exportBackup(service, (await input(request)).passphrase)
-        response.writeHead(200, { ...securityHeaders, 'Content-Type': 'application/octet-stream', 'Content-Length': archive.length })
-        return response.end(archive)
+        return await exportBackup(service,(await input(request)).passphrase,response)
       }
+      if(fleet && method==='POST' && path==='/v1/diagnostics/encoder') {
+        const result=await service.memory.encoder.encode(['设备连接测试'],{split:true})
+        return json(response,200,{dimension:result.vectors[0][0].length,version:result.version})
+      }
+      if(fleet && method==='GET' && path==='/v1/devices') return json(response,200,{devices:fleet.devices()})
       const companion = /^\/v1\/roles\/([a-zA-Z0-9_-]+)\/companion$/u.exec(path)
       if (companion) {
         service.activeRole(companion[1])
@@ -141,7 +180,7 @@ export function createPartnerServer({ apiKey, serviceOptions, service } = {}) {
     } catch (error) {
       if (response.destroyed) return
       if (response.headersSent) return response.destroy()
-      if (error instanceof PartnerError || [400, 403, 404, 409, 422].includes(error.status)) {
+      if (error instanceof PartnerError || [400, 401, 403, 404, 409, 410, 413, 422, 503].includes(error.status)) {
         return json(response, error.status, { error: error.message, ...(error.code && { code: error.code }) })
       }
       console.error(error)
@@ -150,9 +189,9 @@ export function createPartnerServer({ apiKey, serviceOptions, service } = {}) {
   })
   const closeSockets = channelSockets(http,channels)
   const stopListening=http.close.bind(http)
-  http.close=callback=>{closeSockets();channels.close();return stopListening(callback)}
+  http.close=callback=>{closeSockets();fleet?.close();channels.close();return stopListening(callback)}
   http.on('close', () => service.close())
-  return { http, service, channels }
+  return { http, service, channels, fleet, directory }
 }
 
 function main() {
@@ -161,7 +200,7 @@ function main() {
   const host = process.env.PARTNER_HOST || '127.0.0.1'
   const port = Number(process.env.PARTNER_PORT || 47821)
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error('PARTNER_PORT 无效。')
-  const { http } = createPartnerServer({ apiKey, serviceOptions: {
+  const { http } = createPartnerServer({ apiKey, cloud:process.env.RAINBOW_CLOUD==='1', serviceOptions: {
     dataDirectory: process.env.PARTNER_DATA_DIR,
     workspaceRoot: process.env.PARTNER_WORKSPACE_ROOT,
     allowWrite: process.env.PARTNER_ALLOW_WRITE === '1',

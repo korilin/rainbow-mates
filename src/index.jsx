@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { DevicePanel, WorkspaceChoice } from './devices.jsx'
 import { fileIcon } from './file-icon.jsx'
 import { ContentMarkdown, ContentPanel, GeneratedMedia, contentKey, workspaceTabId } from './content.jsx'
 import {
@@ -29,7 +30,7 @@ const byActivity = (a, b) => b.activityAt - a.activityAt
 const appIcon = './app-icon.png'
 const art = (type, form = 'chibi') => './art/' + type + '-' + form + '.png'
 const byId = (items, id) => items.find(item => item.id === id)
-const roleStatus = { disconnected: '未连接', working: '任务中', replying: '回复中', idle: '空闲' }
+const roleStatus = { waiting_worker: '等待推理', disconnected: '未连接', working: '任务中', replying: '回复中', idle: '空闲' }
 const partnerStatus = partner => partner?.connected ? '已连接' : partner?.configured ? '未连接' : '尚未配置'
 const referenceIcons = { directory: Folder }
 const time = timestamp => new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(timestamp)
@@ -250,16 +251,19 @@ async function choosePath(kind, update, fail) {
   } catch (error) { fail(errorText(error)) }
 }
 
-function ThreadFields({ data, update, defaultDirectory, onError }) {
+function ThreadFields({ devices, data, update, defaultDirectory, onError }) {
+  const workspace = devices?.find(device=>device.id===data.deviceId)?.resources.find(r=>r.id===data.workspaceId)
+  const canWrite = Boolean(workspace?.writeAccess || workspace?.actions?.includes('write'))
   return <>
     <label>会话名称<input required maxLength={60} value={data.name} onChange={event => update('name', event.target.value)} placeholder="比如：发布计划" /></label>
     <label>会话详情<textarea rows={3} maxLength={4000} value={data.description} onChange={event => update('description', event.target.value)}
       placeholder="描述会话用途和范围，供成员处理消息时参考。" /></label>
-    <label>工作目录<span className="path-input"><input value={data.cwd} onChange={event => update('cwd', event.target.value)}
+    <WorkspaceChoice devices={devices || []} data={data} update={update} />
+    <label>本机附件目录<span className="path-input"><input value={data.cwd} onChange={event => update('cwd', event.target.value)}
       placeholder="默认目录" title={data.cwd || defaultDirectory} />
       <IconButton icon={Folder} label="选择工作目录" onClick={() => choosePath('directory', value => update('cwd', value), onError)} /></span></label>
-    <label className="check-label"><input type="checkbox" disabled={!data.cwd} checked={Boolean(data.cwd && data.writeAccess)} onChange={event => update('writeAccess', event.target.checked)} />
-      <span>允许写入工作目录<small>角色执行任务时仍受 Partner Server 的目录和写入权限设置约束。</small></span>
+    <label className="check-label"><input type="checkbox" disabled={!canWrite} checked={Boolean(canWrite && data.writeAccess)} onChange={event => update('writeAccess', event.target.checked)} />
+      <span>允许写入工作目录<small>仅在目标设备为此工作区授权时可启用。</small></span>
     </label>
   </>
 }
@@ -276,13 +280,13 @@ function RoleChoices({ roles, roleIds, onChange }) {
   </div>
 }
 
-function ThreadDialog({ roles, groupId, defaultDirectory, close, onSaved }) {
+function ThreadDialog({ devices, roles, groupId, defaultDirectory, close, onSaved }) {
   const [data, setData] = useState({ name: '', description: '', cwd: '', roleIds: roles.map(role => role.id), writeAccess: false })
   const { error, busy, save, setError } = useSave(onSaved)
   const update = (name, value) => setData(prev => ({ ...prev, [name]: value }))
   return <Dialog title="新建会话" close={close}>
     <form className="stack" onSubmit={event => save(event, 'room', { ...data, groupId })}>
-      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
+      <ThreadFields devices={devices} data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
       <fieldset>
         <legend>会话成员</legend>
         <RoleChoices roles={roles} roleIds={data.roleIds} onChange={value => update('roleIds', value)} />
@@ -326,10 +330,21 @@ function ProfileSettings({ profile, name, avatar, onName, onAvatar, busy, onErro
   </fieldset>
 }
 
+function DeviceDialog({partner,close}) {
+  const [error,setError] = useState('')
+  return <Dialog title="设备与服务" close={close}>
+    <div className="stack">
+      <p className="dialog-note" role="status">{partnerStatus(partner)} · {partner.url}</p>
+      <DevicePanel partner={partner} onError={setError} />
+      {error && <div role="alert" className="form-error">{error}</div>}
+    </div>
+  </Dialog>
+}
+
 function SettingsDialog({ settings, partner, close }) {
   const savedUrl = partner?.url || ''
-  const [partnerUrl, setPartnerUrl] = useState(savedUrl)
-  const [partnerApiKey, setPartnerApiKey] = useState('')
+  const [partnerUrl, setPartnerUrl] = useState(savedUrl || 'https://partner.korilin.com')
+  const [pairingCode, setPairingCode] = useState('')
   const [name, setName] = useState(settings.profile?.name || '')
   const [avatar, setAvatar] = useState(undefined)
   const [busy, setBusy] = useState(false)
@@ -344,7 +359,7 @@ function SettingsDialog({ settings, partner, close }) {
     setBusy(true)
     setError('')
     try {
-      await api.saveSettings({ profile: { name, avatar }, partnerUrl: partnerUrl.trim(), partnerApiKey: partnerApiKey.trim() })
+      await api.saveSettings({ profile: { name, avatar }, partnerUrl: !savedUrl && !pairingCode.trim() ? '' : partnerUrl.trim(), pairingCode: pairingCode.trim() })
       close()
     } catch (failure) { setError(errorText(failure)) } finally { setBusy(false) }
   }
@@ -382,17 +397,18 @@ function SettingsDialog({ settings, partner, close }) {
         </p>
         <label>服务地址<input type="url" value={partnerUrl} onChange={event => setPartnerUrl(event.target.value)}
           placeholder="http://127.0.0.1:47821" autoComplete="off" spellCheck={false} /></label>
-        <label>API key<input type="password" value={partnerApiKey} onChange={event => setPartnerApiKey(event.target.value)}
-          placeholder={partner?.configured && sameServer ? '留空保留已保存的 API key' : '输入服务的 API key'} autoComplete="off" /></label>
+        <label>一次性配对码<input type="password" value={pairingCode} onChange={event => setPairingCode(event.target.value)}
+          placeholder={partner?.configured && sameServer ? '已配对，无需再次输入' : '从已配对设备的设置中生成'} autoComplete="off" /></label>
         <div className="partner-actions">
-          <button type="button" className="secondary-button" disabled={!partner?.configured || !sameServer || Boolean(partnerApiKey)}
+          <button type="button" className="secondary-button" disabled={!partner?.configured || !sameServer || Boolean(pairingCode)}
             onClick={refresh}><RefreshCw size={14} />重新连接</button>
-          <button type="button" className="secondary-button" disabled={!savedUrl}
+          {!partner?.deviceId && <button type="button" className="secondary-button" disabled={!savedUrl}
             onClick={() => api.run('partnerAdmin').catch(failure => setError(errorText(failure)))}>
             <ExternalLink size={14} />管理角色
-          </button>
+          </button>}
         </div>
       </fieldset>
+      {partner?.deviceId && sameServer && <DevicePanel partner={partner} onError={setError} />}
       <FormFooter error={error} close={close} label="保存" busy={busy || picking || refreshing} />
     </form>
   </Dialog>
@@ -506,9 +522,9 @@ function SideBar({ state, page, navigate, show, close, command, sidebarAction, o
         })}
       </nav>
     </div>
-    <button className="partner-link" onClick={() => { show({ type: 'settings' }); close() }}>
+    <button className="partner-link" onClick={() => { show({ type: state.partner?.deviceId ? 'devices' : 'settings' }); close() }}>
       <span className="partner-link-icon"><Server size={17} /></span>
-      <span><strong>Partner Server</strong><small><i className={state.partner?.connected ? 'green-dot' : 'muted-dot'} />{partnerStatus(state.partner)}</small></span>
+      <span><strong>{state.partner?.deviceId ? '我的设备' : '连接 Partner Server'}</strong><small><i className={state.partner?.connected ? 'green-dot' : 'muted-dot'} />{partnerStatus(state.partner)}{state.partner?.connected && ' · '+state.partner.devices.filter(d => d.online).length+' 台在线'}</small></span>
       <ChevronRight size={16} />
     </button>
   </aside>
@@ -629,7 +645,7 @@ function Message({ message, draft, thread, roles, user, onReply, onView, onConve
   const currentRole = author && byId(roles, author.id)
   const displayRole = currentRole || author
   const currentModel = currentRole?.modelInfo
-  const canAct = !working && !error
+  const canAct = !working && !error && status !== 'sending'
   const receivers = (message.targetIds || []).map(id => byId(roles, id)?.name).filter(Boolean)
   const associatedTaskId = message.taskId || message.taskThreadId || message.relatedTaskId
   const task = author && canAct && associatedTaskId && byId(thread.tasks || [], associatedTaskId)
@@ -654,7 +670,8 @@ function Message({ message, draft, thread, roles, user, onReply, onView, onConve
           : <ContentMarkdown text={message.text || draft || ''} artifacts={message.artifacts} threadId={thread.id} messageId={message.id}
             mentionPlugin={remarkMentions(roles, message.inlineReferences)} onView={onView} onConversation={onConversation} />}
         <GeneratedMedia threadId={thread.id} messageId={message.id} artifacts={message.artifacts || []} onView={onView} />
-        {attachedReferences.length > 0 && <ReferenceList items={attachedReferences} />}
+        {attachedReferences.length > 0 && <ReferenceList items={attachedReferences}
+          onOpen={status === 'sending' ? null : item => onView({kind:'asset',messageId:message.id,item})} />}
       </div>
       {canAct && <div className="message-actions" role="group" aria-label="消息操作">
         <IconButton icon={Reply} label="回复此消息" onClick={onReply} />
@@ -664,15 +681,22 @@ function Message({ message, draft, thread, roles, user, onReply, onView, onConve
       </div>}
       {receivers.length > 0 && <div className="delivery-receipt"><AtSign size={12} />{receivers.join('、')}</div>}
       {!!message.recallingRoleIds?.length && <div className="delivery-receipt">{message.recallingRoleIds.map(id => byId(roles, id)?.name || id).join('、')}正在核对先前收到的消息。</div>}
+      {status === 'sending' && <div className="delivery-receipt">{message.accepted ? '等待同步' : '已保存在本机 · 待送达'}</div>}
       {message.taskError && <div className="delivery-receipt note-error"><CircleAlert size={12} />{message.taskError}</div>}
     </div>
   </article>
 }
 
-function ReferenceList({ items }) {
+function ReferenceList({ items, onOpen }) {
   return <ul className="reference-list" aria-label="引用">
     {items.map(item => {
       const Icon = referenceIcons[item.kind] || fileIcon(item.path || item.name)
+      if (item.blobId && onOpen) return <li key={item.id}>
+        <button type="button" className="file-reference" onClick={() => onOpen(item)} title={'预览或保存 '+item.name}>
+          <Icon size={14} aria-hidden="true"/><span>{item.name}</span>
+          <small>{item.size < 1024 ? item.size+' B' : item.size < 1048576 ? Math.ceil(item.size/1024)+' KiB' : (item.size/1048576).toFixed(1)+' MiB'}</small>
+        </button>
+      </li>
       return <li key={item.id} title={item.path || item.key}>
         <Icon size={13} aria-hidden="true" /><span>{item.name}</span>
         {item.runtime && <small>{runtimeLabel[item.runtime]}</small>}
@@ -967,7 +991,9 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
       {task && <div className="composer-task"><span>追问「{task.title}」</span><IconButton icon={X} label="退出任务追问" onClick={clearTask} /></div>}
       {quote && <div className="composer-quote"><QuoteContent message={quote} roles={roles} user={user} />
         <IconButton icon={X} label="取消引用" onClick={() => clearQuote(quote.id)} /></div>}
-      {references.length > 0 && <ul className="composer-attachments" aria-label="待发送引用">
+      {references.some(item => item.kind === 'file') && <p role="status" className="upload-notice">发送时将把所选文件上传到服务器并同步到已配对设备。每个文件限 16 MiB，请勿附加密钥或凭据。</p>}
+      {references.some(item => item.kind === 'directory') && <p role="alert" className="upload-notice">无法发送目录，请移除目录并逐个选择文件。</p>}
+      {references.length > 0 && <ul className="composer-attachments"  aria-label="待发送引用">
         {references.map(item => <ComposerReferenceCard key={item.id} threadId={thread.id} item={item} remove={id => {
           setAttached(attached.current.filter(item => item.id !== id))
           setReferenceError('')
@@ -1024,14 +1050,14 @@ function Composer({ thread, roles, threads, user, fill, error, command, task, cl
   </div>
 }
 
-function SessionSettings({ thread, defaultDirectory, close }) {
+function SessionSettings({ devices, thread, defaultDirectory, close }) {
   const [fields, setFields] = useState({})
   const { error, busy, save, setError } = useSave(close)
   const data = { ...thread, ...fields }
   const update = (name, value) => setFields(previous => ({ ...previous, [name]: value }))
   return <Dialog title="会话设置" close={close}>
     <form className="stack" onSubmit={event => save(event, 'threadSettings', { threadId: thread.id, ...fields })}>
-      <ThreadFields data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
+      <ThreadFields devices={devices} data={data} update={update} defaultDirectory={defaultDirectory} onError={setError} />
       <FormFooter error={error} close={close} label="保存设置" busy={busy || thread.busy} />
     </form>
   </Dialog>
@@ -1080,8 +1106,8 @@ function RoleLibrary({ roles, partner, show, onMember, sidebarAction }) {
           try { await sidebarAction(() => api.run('partnerRefresh'), '角色已同步') }
           finally { setRefreshing(false) }
         }}><RefreshCw size={14} />{refreshing ? '正在同步…' : '同步角色'}</button>
-        <button type="button" className="secondary-button" onClick={() => sidebarAction(() => api.run('partnerAdmin'))}>
-          <ExternalLink size={14} />管理角色
+        <button type="button" className="secondary-button" onClick={() => show({type:'settings'})}>
+          <Settings size={14} />连接设置
         </button>
       </div> : <button type="button" className="primary-button" onClick={() => show({ type: 'settings' })}>连接服务</button>}
     </header>
@@ -1375,6 +1401,7 @@ function App() {
     }} />}
     {memberCard && byId(state.roles, memberCard.roleId) && <MemberCard card={memberCard} role={byId(state.roles, memberCard.roleId)} close={closeMember}
       onMessage={async roleId => { await api.run('direct', { roleId }); setPage('chat'); setSidebar(false) }} />}
+    {dialog?.type === 'devices' && <DeviceDialog partner={state.partner} close={close} />}
     {dialog?.type === 'settings' && <SettingsDialog settings={state.settings} partner={state.partner} close={close} />}
     {dialog?.type === 'newGroup' && <GroupNameDialog close={close} />}
     {dialog?.type === 'renameGroup' && dialogGroup && !isBuiltinThreadGroup(dialogGroup.id) && <GroupNameDialog group={dialogGroup} close={close} />}
@@ -1383,9 +1410,9 @@ function App() {
     {dialog?.type === 'renameThread' && dialogThread && <RenameThreadDialog thread={dialogThread} close={close} />}
     {dialog?.type === 'deleteThread' && dialogThread && <DeleteThreadDialog thread={dialogThread} close={close}
       hasReplies={state.threads.some(item => item.parentId === dialogThread.id)} />}
-    {dialog?.type === 'sessionSettings' && dialogThread && <SessionSettings thread={dialogThread} defaultDirectory={state.defaultDirectory} close={close} />}
+    {dialog?.type === 'sessionSettings' && dialogThread && <SessionSettings devices={state.partner?.devices} thread={dialogThread} defaultDirectory={state.defaultDirectory} close={close} />}
     {dialog?.type === 'threadRoles' && dialogThread && <ThreadMembersDialog thread={dialogThread} roles={state.roles} close={close} />}
-    {dialog?.type === 'room' && <ThreadDialog roles={state.roles} groupId={dialog.groupId} defaultDirectory={state.defaultDirectory}
+    {dialog?.type === 'room' && <ThreadDialog devices={state.partner?.devices} roles={state.roles} groupId={dialog.groupId} defaultDirectory={state.defaultDirectory}
       close={close} onSaved={() => { close(); setPage('chat') }} />}
   </div>
 }

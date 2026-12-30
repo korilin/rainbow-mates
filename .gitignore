@@ -7,5 +7,5 @@ desktop/native/
 
 *.key
 *.p12
-!build/signing/identity.p12
+*.pfx
 build/*.tmp

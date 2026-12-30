@@ -58,8 +58,8 @@ export class RoleMemory {
     return this.mcp.start().catch(error => this.issue('mcp', error))
   }
 
-  configure({ resolveRole, actors, beforeTick, onStatus, publishedRecall = this.publishedRecall }) {
-    Object.assign(this, { resolveRole, actors, beforeTick, onStatus, publishedRecall })
+  configure({ resolveRole, waitingWorker, actors, beforeTick, onStatus, publishedRecall = this.publishedRecall }) {
+    Object.assign(this, { resolveRole, waitingWorker, actors, beforeTick, onStatus, publishedRecall })
   }
 
   owner(roleId, profileId) { return roleOwner(roleId, profileId) }
@@ -135,11 +135,11 @@ export class RoleMemory {
     signal?.throwIfAborted()
     const next = () => this.database.hasPending(owner,through,allowRow)
     if (!next()) return
-    if (!this.waitMs || !this.resolveRole) return this.pendingRead(owner)
+    if (!this.waitMs || !this.resolveRole || this.waitingWorker?.(owner)) return this.pendingRead(owner)
     const stop = AbortSignal.any([AbortSignal.timeout(this.waitMs),this.controller.signal,...(signal ? [signal] : [])])
     const publication = 'publish:' + owner
     while (!stop.aborted && !this.closed && next()) {
-      if (this.database.state(owner)?.retry_at > this.clock()) break
+      if (this.waitingWorker?.(owner) || this.database.state(owner)?.retry_at > this.clock()) break
       await new Promise(resolve => {
         const end = () => {
           this.publications.off(publication,end)
@@ -711,7 +711,7 @@ export class RoleMemory {
   }
 
   drain(owner, through = Number.MAX_SAFE_INTEGER, organizedDay) {
-    if (this.closed || !this.resolveRole) return Promise.resolve()
+    if (this.closed || !this.resolveRole || this.waitingWorker?.(owner)) return Promise.resolve()
     const active = this.jobs.get(owner)
     if (active) return active
     const state = this.database.state(owner)
@@ -730,8 +730,8 @@ export class RoleMemory {
       }
     }
     const job = run().catch(error => {
-      if (this.closed || error === pause || organizer?.signal.aborted) return
-      this.database.recordFailure(owner, String(error?.message || error), this.clock(),error.code==='INFERENCE_STOPPED')
+      if (this.closed || error === pause || organizer?.signal.aborted || error.code === 'WAITING_WORKER') return
+      this.database.recordFailure(owner, String(error?.message || error), this.clock(),['INFERENCE_STOPPED','INFERENCE_UNCERTAIN'].includes(error.code))
     }).finally(() => {
       this.jobs.delete(owner)
       this.publications.emit('publish:'+owner)

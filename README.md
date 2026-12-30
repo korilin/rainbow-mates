@@ -2,6 +2,12 @@
 
 Rainbow Mates 是桌面会话客户端，负责私聊、群聊、分组、消息和任务。`partner-server/` 是可单独启动的角色服务，负责角色身份、观察、情绪、关系、持续记忆、主动行为和 Codex / DeepSeek Harness（DSH）执行。两个项目在同一仓库维护，通过 HTTP 投递消息，并通过 WebSocket 接收回复和任务进度。
 
+## 多端使用
+
+当前部署地址为 https://partner.korilin.com 。打开「我的设备」查看在线设备，在目标设备的「设备状态页」点击「启动并检查」。新增聊天端选「配对客户端」，新增执行端选「添加执行设备」。详见[多端部署与恢复](docs/multi-device-design.md)和[设备授权](device-agent/README.md)。
+
+桌面和执行端的登录令牌只保存在各自的 0600 明文文件中，同一用户下的进程可以读取。备份密钥单独保管。运行时不使用 macOS 钥匙串。下方 macOS 签名说明只适用于构建。
+
 ## 本地启动
 
 需要 Node.js 22.13 或更新版本。在 **运行服务的机器** 上安装并登录所需的 Codex 或 DSH。服务默认监听 `127.0.0.1:47821`，使用独立的数据目录。 如果已经试运行过开发中的数据库格式，首次启动正式版本时将 `PARTNER_DATA_DIR` 指向一个新的空目录。后续重启和备份均沿用这份正式数据。
@@ -9,13 +15,13 @@ Rainbow Mates 是桌面会话客户端，负责私聊、群聊、分组、消息
 ```sh
 npm ci --prefix partner-server
 npm run setup:partner-model
-PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" npm run start:partner
+PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" RAINBOW_CLOUD=1 npm run start:partner
 ```
 
 将 `RAINBOW_PARTNER_KEY` 设为你生成的随机密钥。`setup:partner-model` 下载并核对固定版本的记忆模型，首次完整下载约 592 MB。也可以用 `PARTNER_MODEL_DIRECTORY` 指向已准备好的模型目录。缺少向量模型时仍可管理角色和执行会话。消息与角色状态存入 social.sqlite，正式记忆存入 experience.sqlite。结构字段和全文检索可独立使用，编码器恢复后补建向量。
 
 1. 打开 [角色管理网页](http://127.0.0.1:47821/)，输入同一个 API key。为角色选择已安装运行时提供的模型及推理强度。
-2. 在另一个终端执行 `npm ci` 和 `npm start`，或打开由当前源码打包的 Rainbow Mates。进入「设置 → Partner Server」，保存服务地址和 API key。
+2. 在另一个终端执行 `npm ci` 和 `npm start`，或打开由当前源码打包的 Rainbow Mates。进入「设置 → Partner Server」，保存服务地址和一次性客户端配对码。首次配对用管理密钥向本地 /v3/pair-code POST 请求 {"kind":"client"}，详见 deploy/pair-code。云端模式需要单独注册执行设备。
 3. 打开私聊或群聊进行对话。修改服务端角色后，可在桌面「角色」页立即刷新。
 
 ### 推理开销与暂停
@@ -32,7 +38,7 @@ PARTNER_API_KEY="$RAINBOW_PARTNER_KEY" npm run start:partner
 
 - 如需让角色访问指定工作区，在服务端设置 `PARTNER_WORKSPACE_ROOT`。会话路径需同时存在于客户端和服务端，并位于该根目录下。未配置根目录时，服务使用自己的默认工作目录。
 - 开启写操作需要服务端显式设置 `PARTNER_ALLOW_WRITE=1`，同时允许该会话写入。客户端侧文件预览与引用仍读取客户端文件，跨机器时双方的路径及文件不自动同步。
-- 用 `PARTNER_HOST`、`PARTNER_PORT` 调整监听，用 `PARTNER_DATA_DIR` 调整角色和记忆的保存位置。跨机器连接时，将服务放在 HTTPS 反向代理后，并使用 HTTPS 根地址配置客户端。API key 同时拥有角色管理和执行权限，应仅提供给可信的客户端和管理者。
+- 用 `PARTNER_HOST`、`PARTNER_PORT` 调整监听，用 `PARTNER_DATA_DIR` 调整角色和记忆的保存位置。跨机器连接时，将服务放在 HTTPS 反向代理后，并使用 HTTPS 根地址配置客户端。API key 同时拥有角色管理和执行权限，仅供管理员使用。
 
 ### 打包 macOS 客户端
 
@@ -41,7 +47,15 @@ npm ci
 npm run package:mac
 ```
 
-打包按项目固定身份签名。首次在新电脑打包时，按 macOS 弹窗输入签名备份密码并完成钥匙串授权。证书与加密私钥备份位于 `build/signing/identity.p12`，密码由维护者单独保管。签名也可用 `npm run setup:mac` 提前准备。应用包可放入「应用程序」，角色服务另行启动。
+Rainbow Mates 使用项目独立的自签名证书 `Rainbow Mates Local Signing`。打包会固定应用标识、证书指纹和旧版签名要求，并校验主应用、Electron Helper 和框架。验签失败时保留原来的应用包。角色服务另行启动。
+
+- 本机默认钥匙串已有对应证书和私钥时，打包无需备份文件。可用 `npm run setup:mac` 检查签名身份。
+- 新电脑请从维护者处安全取得原始加密备份，放到 `build/signing/identity.p12`，执行 `npm run setup:mac`。脚本先校验备份摘要，再由 macOS 弹窗收取密码。请分开保管密码和备份。仓库仅应跟踪 `certificate.pem` 和 `identity.json`，不要提交私钥。
+- 单独验签可执行 `node scripts/verify-signing.mjs "/Applications/Rainbow Mates.app"`。脚本不修改系统信任设置。自签名可保持应用身份一致，不能代替 Apple Developer ID 签名和公证，下载的包可能被 Gatekeeper 拦截。
+
+#### GitHub Actions 手动打包
+
+在仓库 Actions Secrets 配置 `RAINBOW_CERTIFICATE_BASE64`（上述原始 p12 的 Base64）和 `RAINBOW_P12_PASSWORD`（备份密码）。在 main 分支手动运行 Signed Rainbow Mates macOS build。工作流向临时钥匙串导入身份，打包后清理并还原搜索列表，解压复验成功后保存 arm64 ZIP 七天。缺少密钥或证书不符会中止。工作流仅生成测试构件，不发布版本或回写版本记录，重复运行可能产生相同版本号。
 
 ## 版本号
 

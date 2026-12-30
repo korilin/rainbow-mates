@@ -203,7 +203,7 @@ export class LifeScheduler {
     }
     this.core.run("UPDATE life_wake SET lease_until=? WHERE lease=? AND state='waiting' AND lease_until>?",
       now+lease,this.channels.worker,now)
-    const enabled=this.service.roles().filter(r=>r.model && this.awake(r.id,now))
+    const enabled=this.service.roles().filter(r=>r.model && !this.service.waitingWorker?.(r.id) && this.awake(r.id,now))
     if (!enabled.length) return
     const rows = this.core.rows(`SELECT * FROM life_wake w WHERE state='waiting' AND due<=? AND lease_until<=?
       AND NOT EXISTS(SELECT 1 FROM life_wake held WHERE held.role=w.role AND held.lease_until>?)
@@ -220,8 +220,12 @@ export class LifeScheduler {
       this.active.set(row.role,{id:row.id,controller})
       void this.evaluate(row,controller).catch(error => {
         if (this.closed || controller.signal.aborted) return
+        if (error.code==='WAITING_WORKER') {
+          this.core.run("UPDATE life_wake SET lease=NULL,lease_until=0,due=? WHERE id=? AND state='waiting' AND lease=?",this.clock()+1000,row.id,this.channels.worker)
+          return
+        }
         const attempts=row.tries+1
-        const exhausted=attempts>=2 || error.code==="INFERENCE_STOPPED"
+        const exhausted=attempts>=2 || ['INFERENCE_STOPPED','INFERENCE_UNCERTAIN'].includes(error.code)
         this.core.transaction(()=>{
           const updated=this.core.run(`UPDATE life_wake SET state=?,tries=?,due=?,reason=?,finished=?,lease=NULL,lease_until=0 WHERE id=? AND state='waiting' AND lease=? AND lease_until>?`,
             exhausted?'failed':'waiting',attempts,this.clock()+Math.min(60*minute,minute*2**attempts),String(error.message).slice(0,400),

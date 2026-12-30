@@ -7,12 +7,13 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { packager } from '@electron/packager'
 import { nextPackageVersion } from './package-version.mjs'
-import { prepareSigning } from './prepare-signing.mjs'
+import { verifySigning } from './verify-signing.mjs'
+import { bundleId, prepareSigning } from './prepare-signing.mjs'
 
 if (process.platform !== 'darwin') throw new Error('请在 macOS 上构建应用包。')
 
 const project = fileURLToPath(new URL('..', import.meta.url))
-const stateDirectory = join(homedir(), 'Library', 'Application Support', 'Rainbow Mates Build')
+const stateDirectory = process.env.GITHUB_ACTIONS === 'true' ? join(process.env.RUNNER_TEMP, 'rainbow-build') : join(homedir(), 'Library', 'Application Support', 'Rainbow Mates Build')
 const stateFile = join(stateDirectory, 'versions.json')
 
 if (process.argv[2] === '--locked') {
@@ -26,7 +27,6 @@ if (process.argv[2] === '--locked') {
 }
 
 async function packageMac() {
-  const signingFile = join(stateDirectory, 'signing.json')
   const signing = await prepareSigning()
   const require = createRequire(import.meta.url)
 
@@ -75,27 +75,23 @@ async function packageMac() {
     const [output] = await packager({
       dir: source, name: productName, platform: 'darwin', arch: process.arch, electronVersion,
       appVersion: version, buildVersion: macBuildVersion, extendInfo: { RainbowMatesVersion: displayVersion },
-      appBundleId: 'build.rainbowdeskmates.desktop', appCategoryType: 'public.app-category.productivity',
+      appBundleId: bundleId, appCategoryType: 'public.app-category.productivity',
       icon, asar: { unpack: '**/*.{node,dylib}' }, prune: false,
       osxSign: {
         identity: signing.identity, keychain: signing.keychain, identityValidation: false,
         preAutoEntitlements: false, continueOnError: false,
-        optionsForFile: () => ({ hardenedRuntime: false, timestamp: 'none' }),
+        optionsForFile: path => ({
+          hardenedRuntime: false, timestamp: 'none',
+          // Untrusted self-signed certificates otherwise default to a different designated requirement.
+          ...(basename(path) === productName + '.app' ? { requirements: '=' + signing.requirement } : {}),
+        }),
       },
       out: join(temporary, 'output'),
       ...(process.env.RDS_ELECTRON_ZIP_DIR ? { electronZipDir: process.env.RDS_ELECTRON_ZIP_DIR } : {}),
     })
     const appName = productName + '.app'
     const appPath = join(output, appName)
-    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--test-requirement',
-      '=certificate leaf = H"' + signing.identity + '" and identifier "build.rainbowdeskmates.desktop"', appPath])
-    const requirementsOutput = spawnSync('/usr/bin/codesign', ['--display', '-r-', appPath], { encoding: 'utf8' })
-    if (requirementsOutput.error) throw requirementsOutput.error
-    if (requirementsOutput.status !== 0) throw new Error('无法读取应用签名要求。')
-    const requirement = /^#?\s*(designated => .+)$/m.exec(requirementsOutput.stdout + '\n' + requirementsOutput.stderr)?.[1]
-    if (!requirement || /\bcdhash\b/.test(requirement)) throw new Error('应用签名身份未固定。')
-    if (signing.requirement && signing.requirement !== requirement) throw new Error('本次应用签名要求与既有版本不一致。')
-    if (!signing.requirement) await writeFile(signingFile, JSON.stringify({ ...signing, requirement }, null, 2) + '\n', { mode: 0o600 })
+    await verifySigning(appPath)
     await writeFile(stateTemporary, JSON.stringify(state, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
     const destination = join(releaseDirectory, basename(output))
     await publishPackage(output, destination, stateTemporary)

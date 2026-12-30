@@ -77,14 +77,14 @@ export class References {
     return { path, mime, size: details.size }
   }
 
-  resolve(threadId, ids) {
+  resolve(threadId, ids, metadataOnly = false) {
     if (!Array.isArray(ids) || ids.length > referenceLimit) throw new Error('每条消息最多引用 8 项。')
     const scope = this.choices.get(threadId)
     let remaining = 18_000
     return [...new Set(ids)].map(id => {
       const item = scope?.get(id)
       if (!item) throw new Error('引用已失效，请重新选择。')
-      if (!remaining || !['file', 'directory', 'skill'].includes(item.kind)) return item
+      if (metadataOnly || !remaining || !['file', 'directory', 'skill'].includes(item.kind)) return item
       const limit = Math.min(remaining, previewBytes)
       const preview = item.kind === 'directory' ? directoryExcerpt(item.path, limit) : excerpt(item.path, limit)
       remaining -= Buffer.byteLength(preview.excerpt || '')

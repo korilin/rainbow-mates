@@ -2,7 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, prot
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { constants, createReadStream, createWriteStream, mkdirSync } from 'node:fs'
-import { rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import metadata from '../package.json' with { type: 'json' }
@@ -19,6 +19,7 @@ import { previewUserAvatar, saveUserProfile, userAvatarResponse } from './user-p
 import { appTheme, canvasColor } from '../shared/theme.mjs'
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'rainbow-content', privileges: { standard: true, secure: true, stream: true } }])
+process.umask(0o077)
 app.setName(metadata.productName)
 if (process.env.RDS_USER_DATA_DIR) {
   app.setPath('userData', resolve(process.env.RDS_USER_DATA_DIR))
@@ -27,7 +28,7 @@ const ready = app.requestSingleInstanceLock()
 let window
 let conversations
 let panelBrowser
-let partnerPoll
+let partnerPoll, directoryPoll
 const here = fileURLToPath(new URL('.', import.meta.url))
 const icon = join(here, '..', 'dist', 'app-icon.png')
 const withAppVersion = state => ({ ...state, appVersion: displayVersion, packaged: app.isPackaged })
@@ -124,8 +125,19 @@ else {
     let store
     let partner
     try {
-      store = new Store(join(data, 'workspace-channel.json'))
+      store = new Store(join(data, 'rainbow.sqlite'))
       partner = new PartnerClient(() => store.value.settings)
+      const importPath = process.env.RAINBOW_PAIR_FILE
+      delete process.env.RAINBOW_PAIR_FILE
+      if (importPath) {
+        const file = await lstat(importPath)
+        if (!file.isFile() || file.uid !== process.getuid() || file.mode & 0o077 || file.size > 4096)
+          throw new Error('配对文件必须由当前用户持有，权限为 0600。')
+        const input = JSON.parse(await readFile(importPath,'utf8'))
+        const paired = await partner.pair(input.partnerUrl || 'https://partner.korilin.com',input.code,input.name)
+        store.mutate(state => Object.assign(state.settings,paired))
+        await rm(importPath)
+      }
       conversations = new Conversations({
         store, defaultDirectory: work, references, partner,
         publish: value => {
@@ -172,14 +184,17 @@ else {
       return result.canceled || !result.filePaths[0] ? null : previewUserAvatar(result.filePaths[0])
     }))
     ipcMain.handle('rainbow:profile-save', guard(profile => saveUserProfile(conversations, profileDirectory, profile)))
-    ipcMain.handle('rainbow:settings-save', guard(async ({ profile, partnerUrl, partnerApiKey }) => {
-      const settings = partnerSettings({ partnerUrl, partnerApiKey }, store.value.settings)
+    ipcMain.handle('rainbow:settings-save', guard(async ({ profile, partnerUrl, pairingCode }) => {
+      const previous = store.value.settings
+      const settings = pairingCode ? await partner.pair(partnerUrl, pairingCode)
+        : !partnerUrl ? {partnerUrl:'',partnerApiKey:'',accountId:null,deviceId:null}
+        : previous.partnerUrl === partnerUrl ? previous
+        : (() => { throw new Error('请提供新设备配对码。') })()
       const changed = settings.partnerUrl !== store.value.settings.partnerUrl || settings.partnerApiKey !== store.value.settings.partnerApiKey
-      const confirmed = changed && settings.partnerUrl ? await partner.state(settings) : undefined
-      saveUserProfile(conversations, profileDirectory, profile, settings)
+      saveUserProfile(conversations, profileDirectory, profile, changed ? settings : undefined)
       if (changed) {
         conversations.stopAll()
-        await conversations.refreshPartner(store.value.settings, confirmed)
+        await conversations.refreshPartner(store.value.settings)
       }
     }))
     ipcMain.handle('rainbow:content-asset', guard(async (threadId, messageId, id) =>
@@ -240,11 +255,27 @@ else {
     refresh()
     partnerPoll = setInterval(refresh, 30_000)
     partnerPoll.unref()
+    let syncing = false
+    directoryPoll = setInterval(async () => {
+      if (syncing || polling || !conversations.partnerState || !store.value.settings.accountId) return
+      syncing = true
+      try { await conversations.directory.pull() }
+      catch (error) {
+        if (error.status === 401) {
+          conversations.stopAll()
+          conversations.partnerState = null
+        }
+        conversations.partnerError = error.message
+        conversations.publish(conversations.snapshot())
+      } finally { syncing = false }
+    },4000)
+    directoryPoll.unref()
     app.on('activate', () => { if (!window) openWindow() })
   })
   app.on('before-quit', () => {
     conversations?.stopAll()
     clearInterval(partnerPoll)
+    clearInterval(directoryPoll)
   })
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 }

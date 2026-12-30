@@ -1,0 +1,33 @@
+name: Signed Rainbow Mates macOS build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.repository == 'korilin/rainbow-mates' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Sign with the project identity
+        env:
+          RAINBOW_CERTIFICATE_BASE64: ${{ secrets.RAINBOW_CERTIFICATE_BASE64 }}
+          RAINBOW_P12_PASSWORD: ${{ secrets.RAINBOW_P12_PASSWORD }}
+        run: bash scripts/package-mac-ci.sh
+      - name: Verify archived app
+        run: |
+          ditto -c -k --keepParent ".release/Rainbow Mates-darwin-arm64/Rainbow Mates.app" Rainbow-Mates-arm64.zip
+          ditto -x -k Rainbow-Mates-arm64.zip "$RUNNER_TEMP/check"
+          node scripts/verify-signing.mjs "$RUNNER_TEMP/check/Rainbow Mates.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Rainbow-Mates-arm64
+          path: Rainbow-Mates-arm64.zip
+          if-no-files-found: error
+          retention-days: 7

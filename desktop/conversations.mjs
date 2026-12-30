@@ -1,3 +1,5 @@
+import { Attachments } from './attachments.mjs'
+import { CloudDirectory } from './cloud-directory.mjs'
 import { deliveryBinding, recordedDelivery, recordedScene } from '../shared/channel-delivery.mjs'
 import { subscribeChannel } from '../shared/channel-connection.mjs'
 import { randomUUID } from 'node:crypto'
@@ -147,6 +149,8 @@ function referencedConversation(state, fromId, id) {
 export class Conversations {
   constructor({ store, defaultDirectory, publish, activity, references, partner }) {
     Object.assign(this, { store, defaultDirectory, publish, activity, references, partner })
+    this.directory = new CloudDirectory(this)
+    this.attachments = new Attachments(store.attachmentRoot)
     this.subscriptions = new Map()
     this.bindingRequests = new Map()
     this.liveActivity = new Map()
@@ -167,6 +171,10 @@ export class Conversations {
     try {
       const remote = confirmed || (await this.partner.state(settings))
       if (this.partnerRequest !== request) return
+      if (settings.accountId) {
+        await this.directory.pull()
+        if (this.partnerRequest !== request) return
+      }
       this.partnerState = remote
       this.partnerEndpoint = settings.partnerUrl
       this.partnerError = ''
@@ -257,6 +265,9 @@ export class Conversations {
       url: settings.partnerUrl || '',
       configured: Boolean(settings.partnerUrl && partnerApiKey),
       connected: Boolean(this.partnerState),
+      inference: this.partnerState?.inference,
+      devices: settings.accountId ? this.directory.devices : [],
+      deviceId: settings.deviceId,
       error: this.partnerError || ''
     }
     return {
@@ -277,7 +288,12 @@ export class Conversations {
         unread: thread.messages.some(
           (message) => message.author && message.status === 'done' && (message.seq || 0) > (thread.readSeq || 0)
         ),
-        messages: messageTimeline(thread.messages.filter(visibleMessage)).map(publicMessage),
+        messages: [
+          ...messageTimeline(thread.messages.filter(visibleMessage)).map(publicMessage),
+          ...(settings.accountId ? (this.store.value.outbox || []).filter(item => item.threadId === thread.id &&
+            !item.historical && item.server === this.store.value.partnerServerId).map(item =>
+              publicMessage({...item.user,status:'sending',accepted:item.accepted})) : [])
+        ],
         busy: (thread.tasks || []).some((t) => ['running', 'queued'].includes(t.status)),
         tasks: (thread.tasks || []).map(({ sessions, ...task }) => task)
       }))
@@ -298,10 +314,20 @@ export class Conversations {
 
   messageAsset(threadId, messageId, id) {
     const { thread, message } = this.contentMessage(threadId, messageId)
+    const attachment = message.references?.find(item => item.kind === 'file' && item.blobId && item.id === id)
+    if (attachment) return this.attachments.asset(attachment,this.store.value.settings,this.partner)
     return resolveAsset(thread, message, id, this.defaultDirectory)
   }
 
   dispatch(action, input = {}) {
+    if (this.store.value.settings.accountId) {
+      if (this.directory.handles(action)) return this.directory.edit(action,input)
+      if (['inferencePolicy','pairCode','revokeDevice','service','syncDirectory'].includes(action)) return this.directory.command(action,input)
+    }
+    return this.dispatchLocal(action,input)
+  }
+
+  dispatchLocal(action, input = {}) {
     const { threadId, groupId } = input
     switch (action) {
       case 'dismissDeletionNotice':
@@ -314,10 +340,15 @@ export class Conversations {
       case 'direct':
         return this.openDirect(input)
       case 'markRead':
-        return this.change((state) => {
+        this.change((state) => {
           const thread = getThread(state, threadId)
-          thread.readSeq = Math.max(thread.readSeq || 0, Math.min(thread.messageSeq || 0, Number(input.seq) || 0))
+          const seq = Math.min(thread.messageSeq || 0, Number(input.seq) || 0)
+          if (seq > (thread.readSeq || 0)) {
+            thread.readSeq = seq
+            if (state.settings.accountId) thread.readPending = true
+          }
         })
+        return this.directory.flushRead(threadId)
       case 'room':
         return this.createRoom(input)
       case 'threadId':
@@ -417,7 +448,9 @@ export class Conversations {
       name: required(input.name, 60, '会话名'),
       description: clean(input.description, 4000),
       cwd,
-      writeAccess: Boolean(cwd && input.writeAccess === true),
+      workspaceId: clean(input.workspaceId,120),
+      deviceId: clean(input.deviceId,120),
+      writeAccess: Boolean((cwd || (input.workspaceId && input.deviceId)) && input.writeAccess === true),
       computerUse: input.computerUse === true,
       roleIds: roster(state, input.roleIds)
     }
@@ -649,6 +682,7 @@ export class Conversations {
         anchorMessageId: messageId,
         anchor,
         anchorObserverIds: [...roleIds],
+        deviceId: parent.deviceId, workspaceId: parent.workspaceId,
         cwd,
         writeAccess,
         computerUse,
@@ -730,7 +764,7 @@ export class Conversations {
     if (selectedIds.length > referenceLimit) throw new Error('每条消息最多引用 8 项。')
     const catalogIds = selectedIds.filter((id) => typeof id !== 'string' || !id.startsWith('conversation:'))
     if (catalogIds.length && !this.references) throw new Error('引用不可用。')
-    const selected = new Map((this.references?.resolve(threadId, catalogIds) || []).map((item) => [item.id, item]))
+    const selected = new Map((this.references?.resolve(threadId, catalogIds, Boolean(state.settings.accountId)) || []).map((item) => [item.id, item]))
     for (const id of selectedIds) {
       if (typeof id !== 'string' || !id.startsWith('conversation:')) continue
       if (!inlineReferences.some((span) => span.id === id && span.kind === 'conversation'))
@@ -769,6 +803,12 @@ export class Conversations {
       if (roles.some((role) => role.partnerArchived)) throw new Error('私聊角色已不在当前角色服务中。')
       user.targetIds = thread.roleIds
     }
+    if (state.settings.accountId && user.references) {
+      user.references = await this.attachments.stage(user.references,state.settings)
+      if (state.settings.partnerApiKey !== this.store.value.settings.partnerApiKey ||
+        thread.revision !== getThread(this.store.value,threadId).revision)
+        throw new Error('账号或会话已改变，请重新发送。')
+    }
     const config = this.config(thread)
     const message = {
       id: user.id,
@@ -789,6 +829,10 @@ export class Conversations {
     this.store.mutate((state) => {
       ;(state.outbox ||= []).push(pending)
     })
+    if (state.settings.accountId) {
+      this.publish?.(this.snapshot())
+      if (!this.partnerState) return
+    }
     return this.sendPending(thread, pending)
   }
 
@@ -812,7 +856,7 @@ export class Conversations {
       acceptanceChecks: [],
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       visibility: thread.kind === 'direct' ? 'direct' : 'group',
-      cwd: thread.cwd,
+      cwd: state.settings.accountId && !thread.workspaceId ? '' : thread.workspaceId ? 'device:' + thread.deviceId + ':' + thread.workspaceId : thread.cwd,
       writeAccess: thread.writeAccess,
       actorName,
       template: [
@@ -874,12 +918,30 @@ export class Conversations {
             channelConfig: key, channelVersion: sub.binding.channelVersion, deliveryBinding:deliveryBinding(sub.binding)
           }))
         }
+        const queue = []
+        let flush
+        const commit = () => {
+          clearTimeout(flush)
+          flush = null
+          if (sub.abort.signal.aborted) return
+          try { this.receiveBatch(threadId,queue.splice(0)) }
+          catch (error) {
+            sub.abort.abort()
+            this.subscriptions.delete(threadId)
+            this.partnerError = error.message
+            this.publish?.(this.snapshot())
+          }
+        }
         subscribeChannel({
           url: settings.partnerUrl,
           credential: sub.binding.credential,
           signal: sub.abort.signal,
           cursor: () => this.store.value.threads.find((t) => t.id === threadId)?.channelCursor || 0,
-          apply: (output) => this.receive(threadId, output),
+          apply: (output) => {
+            queue.push(output)
+            if (queue.length >= 250) commit()
+            else flush ||= setTimeout(commit, 20)
+          },
           issue: (error) => {
             this.partnerError = error.message
             this.publish?.(this.snapshot())
@@ -928,6 +990,12 @@ export class Conversations {
       }
       const current = find(this.store.value)
       if (!current || (!current.historical && retirementFor(this.store.value,current.threadId))) return
+      for (const ref of queued.message.references || []) {
+        if (ref.kind !== 'file' || !ref.blobId || current.uploaded?.includes(ref.blobId)) continue
+        await this.attachments.upload(ref,sub.settings,this.partner)
+        if (!find(this.store.value)) return
+        this.store.mutate(state => { (find(state).uploaded ||= []).push(ref.blobId) })
+      }
       const result = await this.partner.deliver(recordedDelivery(binding,queued.message),sub.settings)
       if (result?.accepted!==true || result.id!==queued.message.id) throw new Error('未收到该消息的投递回执。')
       // A live room also needs its visible output. A closed room only needs the observation receipt.
@@ -941,61 +1009,73 @@ export class Conversations {
     return send
   }
 
-  receive(threadId, output) {
-    if (!this.store.value.threads.some((t) => t.id === threadId)) return
-    this.change((state) => {
+  receive(threadId, output) { this.receiveBatch(threadId,[output]) }
+
+  receiveBatch(threadId, outputs) {
+    if (!outputs.length || !this.store.value.threads.some((t) => t.id === threadId)) return
+    this.change(state => {
       const thread = getThread(state, threadId)
-      if (output.seq <= (thread.channelCursor || 0)) return
-      if (output.type === 'message' && !thread.messages.some((m) => m.id === output.id)) {
-        const role = state.roles.find((r) => r.id === output.actorId)
-        const pending = output.actorId === 'user' && state.outbox?.find((p) =>
-          p.server === state.partnerServerId && p.threadId === threadId && p.message.id === output.id)
-        const msg = {
-          ...pending?.user,
-          id: output.id,
-          text: output.text,
-          at: output.at,
-          status: 'done',
-          observerIds: output.observerIds,
-          targetIds: output.mentionIds,
-          replyToId: output.replyToId,
-          ...(output.replyIntent && {replyIntent:output.replyIntent}),
-          taskId: output.taskId,
-          audience: output.audience,
-          ...(output.references?.length && { references: output.references }),
-          ...(output.inlineReferences?.length && { inlineReferences: output.inlineReferences }),
-          ...(role ? { author: roleView(role) } : { clientMessageId: output.id })
-        }
-        thread.messages.push(msg)
-        if (pending) state.outbox = state.outbox.filter((item) => item !== pending)
-        stamp(state, thread, msg)
-      } else if (output.type === 'activity') {
-        const task = thread.tasks?.find((t) => t.id === output.taskId)
-        if (task) {
-          task.activity ||= []
-          const index = task.activity.findIndex((e) => e.id === output.event.id)
-          if (index < 0) task.activity.push(output.event)
-          else task.activity[index] = output.event
-        }
-      } else if (output.type === 'task') {
-        const tasks = (thread.tasks ||= [])
-        const index = tasks.findIndex((t) => t.id === output.task.id)
-        if (index < 0) tasks.push(output.task)
-        else tasks[index] = { ...tasks[index], ...output.task }
-      } else if (output.type === 'recalling' || output.type === 'received') {
-        const message = thread.messages.find((m) => m.id === output.messageId)
-        if (message) {
-          const pending = new Set(message.recallingRoleIds)
-          if (output.type === 'recalling') pending.add(output.roleId)
-          else pending.delete(output.roleId)
-          message.recallingRoleIds = [...pending]
-        }
-      } else if (output.type === 'issue') {
-        const message = thread.messages.find((m) => m.id === output.messageId)
-        if (message) message.taskError = output.error
+      const byId = new Map(thread.messages.map(m => [m.id,m]))
+      for (const output of outputs) {
+        if (output.seq <= (thread.channelCursor || 0)) continue
+        this.project(state,thread,byId,output)
+        thread.channelCursor = output.seq
       }
-      thread.channelCursor = output.seq
     })
+  }
+
+  project(state,thread,byId,output) {
+    const threadId = thread.id
+    if (output.type === 'message' && !byId.has(output.id)) {
+      const role = state.roles.find((r) => r.id === output.actorId)
+      const pending = output.actorId === 'user' && state.outbox?.find((p) =>
+        p.server === state.partnerServerId && p.threadId === threadId && p.message.id === output.id)
+      const msg = {
+        ...pending?.user,
+        id: output.id,
+        text: output.text,
+        at: output.at,
+        status: 'done',
+        observerIds: output.observerIds,
+        targetIds: output.mentionIds,
+        replyToId: output.replyToId,
+        ...(output.replyIntent && {replyIntent:output.replyIntent}),
+        taskId: output.taskId,
+        audience: output.audience,
+        ...(output.references?.length && { references: pending?.user?.references || output.references.map(({path,...ref}) => ref) }),
+        ...(output.inlineReferences?.length && { inlineReferences: output.inlineReferences }),
+        ...(role ? { author: roleView(role) } : { clientMessageId: output.id })
+      }
+      thread.messages.push(msg)
+      byId.set(msg.id,msg)
+      if (pending) state.outbox = state.outbox.filter((item) => item !== pending)
+      stamp(state, thread, msg)
+      if (state.settings.accountId) thread.messageSeq = msg.seq = output.seq
+    } else if (output.type === 'activity') {
+      const task = thread.tasks?.find((t) => t.id === output.taskId)
+      if (task) {
+        task.activity ||= []
+        const index = task.activity.findIndex((e) => e.id === output.event.id)
+        if (index < 0) task.activity.push(output.event)
+        else task.activity[index] = output.event
+      }
+    } else if (output.type === 'task') {
+      const tasks = (thread.tasks ||= [])
+      const index = tasks.findIndex((t) => t.id === output.task.id)
+      if (index < 0) tasks.push(output.task)
+      else tasks[index] = { ...tasks[index], ...output.task }
+    } else if (output.type === 'recalling' || output.type === 'received') {
+      const message = byId.get(output.messageId)
+      if (message) {
+        const pending = new Set(message.recallingRoleIds)
+        if (output.type === 'recalling') pending.add(output.roleId)
+        else pending.delete(output.roleId)
+        message.recallingRoleIds = [...pending]
+      }
+    } else if (output.type === 'issue') {
+      const message = byId.get(output.messageId)
+      if (message) message.taskError = output.error
+    }
   }
 
   async reviewTask(threadId,{taskId,version,attemptId,verdict}) {
