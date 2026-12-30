@@ -144,7 +144,6 @@ export class Directory {
     if(method==='POST' && path==='/v3/inference') {
       check(typeof body.paused==='boolean','请选择启用或暂停。')
       const inference=this.channels.service.inference
-      if(!body.paused) check(inference.limits.day>0,'管理员禁用了模型调用。',403)
       return inference.setPaused(body.paused)
     }
     if(method==='POST' && path==='/v3/services') return {result:await this.fleet.service(body,device.id)}

@@ -1,12 +1,12 @@
 # Rainbow Mates 多端同步与设备执行设计
 
-已部署至 https://partner.korilin.com 。Mac Studio 和 MacBook Pro 都运行桌面端与执行设备。当前只给 Mac Studio 开放编码和推理能力，两台机器都允许用户、大肥鱼和小龙娘操作已登记的设备状态页。角色推理已启用，采用服务默认限制。可在「我的设备」中暂停新调用。下文中的手机、桌宠、跨节点任务迁移和性能目标属于后续设计范围。
+已部署至 https://partner.korilin.com 。Mac Studio 和 MacBook Pro 都运行桌面端与执行设备。当前只给 Mac Studio 开放编码和推理能力，两台机器都允许用户、大肥鱼和小龙娘操作已登记的设备状态页。角色推理已启用，按 UTC 统计调用次数，不设次数上限。可在「我的设备」中暂停新调用。下文中的手机、桌宠、跨节点任务迁移和性能目标属于后续设计范围。
 
 ## 1. 放在哪里
 
 | 位置 | 常驻内容 | 不可用时 |
 |---|---|---|
-| korilin.com | 一个改造后的 Partner Server 进程。会话目录、消息、任务、角色状态、记忆、推理额度、设备注册和调度共用一个服务端 | 客户端保留本地历史和待发箱。禁止脱离中心新发远程指令 |
+| korilin.com | 一个改造后的 Partner Server 进程。会话目录、消息、任务、角色状态、记忆、推理统计、设备注册和调度共用一个服务端 | 客户端保留本地历史和待发箱。禁止脱离中心新发远程指令 |
 | Mac Studio | 常驻 Device Agent，可提供 BGE-M3、Codex、DSH、已授权的工作区与服务 | 其他经授权且环境匹配的设备可接新推理。没有推理节点时仅收消息，任务显示等待 |
 | MacBook 等 | Rainbow Mates 客户端。用户可独立开启 Device Agent，选择提供哪些能力 | 退出聊天客户端不影响常驻 Agent，设备睡眠则离线 |
 | 手机、桌宠、浏览器 | 共用用户身份和会话目录，持有独立设备凭证 | 重连后补拉，移动端不承担常驻任务 |
@@ -69,7 +69,7 @@ B 安装独立于 Electron 的用户级 Agent，macOS 使用 LaunchAgent，Linux
 ## 4. 如何把计算移出云主机
 
 - partner-server/service.mjs 已支持注入 locate、readCatalog、readSkills、run、createMemory。将本地二进制发现与目录校验抽成运行节点接口，服务端根据授权节点的能力清单选择。聊天推理节点与操作目标可以不同。把 cwd 换成 deviceId + workspaceId，由目标端解析真实路径并再次检查目录边界、符号链接、写权限和附件。
-- partner-server/inference.mjs 继续统一额度、停用和调用记录。没有可用执行节点时进入 waiting_worker，节点上线再唤醒，不循环扣额度。领取推理任务时同一事务预留额度和生成 lease_version。修改 channels.mjs 的收件选择逻辑，等待节点不占用 30 秒处理租约。超时旧节点的结果不可覆盖新结果。已开始但结果未知的付费调用不得自动换机重跑。
+- partner-server/inference.mjs 统一管理暂停、停用和调用记录。没有可用执行节点时进入 waiting_worker，节点上线再唤醒，等待期间不计次数。领取推理任务时同一事务记录调用和生成 lease_version。修改 channels.mjs 的收件选择逻辑，等待节点不占用 30 秒处理租约。超时旧节点的结果不可覆盖新结果。已开始但结果未知的付费调用不得自动换机重跑。
 - Codex 和 DSH 凭证只在授权设备本地。原生线程按 provider + deviceId + workspaceId + taskId 绑定。设备缺席时挂起该任务，明确迁移时按云端检查点建立新线程，先核对文件和未决动作。不能把 nativeId 当作跨设备会话。
 - 现有 memory/mcp.mjs 发的是本机工具地址。远端 Agent 需启动仅绑定回环的 MCP 桥，按 jobId 通过已认证 WSS 回调云端。云端用原调用的角色与权限执行记忆检索、来源读取及设备工具，任务结束立即撤销。Codex 与 DSH 都接同一工具协议。纯聊天推理节点不得获得本机任意命令权限。
 - memory/service.mjs 已允许注入 encoder。云端改用 RemoteEncoder，按同一模型版本、切片协议和 1024 维规格验证返回值。设备离线时结构化查询和全文检索继续，向量待补，不反复启动失败的本地进程。当前 retrieval-worker.mjs 会遍历候选向量，限制并发并记录耗时，数据变大后用真实查询评测再决定是否更换索引。

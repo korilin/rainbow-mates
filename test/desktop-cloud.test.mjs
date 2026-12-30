@@ -21,7 +21,7 @@ async function waitFor(condition) {
 async function fixture(t) {
   const root = mkdtempSync(join(tmpdir(),'rainbow-paired-'))
   const {http,fleet} = createPartnerServer({cloud:true, apiKey:'admin-test-only',serviceOptions:{
-    dataDirectory:root,inferenceLimits:{day:0},modelDirectory:null,run:() => assert.fail('unexpected provider call')
+    dataDirectory:root,modelDirectory:null,run:() => assert.fail('unexpected provider call')
   }})
   const clients = []
   await new Promise(done => http.listen(0,'127.0.0.1',done))

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 host=${1:-korilin-server}
 release=/opt/rainbow/releases/$(date -u +%Y%m%dT%H%M%SZ)
-COPYFILE_DISABLE=1 tar --no-xattrs -czf - deploy shared public/art partner-server/{*.mjs,public,runtime,companion,memory,node_modules/ws,package.json} |
+COPYFILE_DISABLE=1 tar --no-xattrs -czf - deploy shared public/art partner-server/{*.mjs,public,runtime,companion,memory,node_modules/ws,node_modules/@js-temporal/polyfill,node_modules/jsbi,package.json} |
 ssh -o BatchMode=yes "$host" "set -e; mkdir -p '$release'; tar --no-same-owner -xzf - -C '$release'; chmod -R u=rwX,go=rX '$release'"
 ssh -o BatchMode=yes "$host" "cd '$release' && bash -se" <<'REMOTE'
 set -euo pipefail

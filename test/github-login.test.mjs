@@ -146,7 +146,7 @@ test('GitHub OAuth independent accounts, browser session, native return and revo
 
 test('账号回收和重启后仍保留独立记忆、角色、设备与消息',async t=>{
   const root=mkdtempSync(join(tmpdir(),'mates-tenants-'))
-  const options={ownerId:'7',apiKey:'internal',cloud:true,serviceOptions:{dataDirectory:root,inferenceLimits:{day:0}}}
+  const options={ownerId:'7',apiKey:'internal',cloud:true,serviceOptions:{dataDirectory:root}}
   let accounts=new Accounts(options)
   t.after(()=>{accounts.close();rmSync(root,{force:true,recursive:true})})
   const a=accounts.get('7'),b=accounts.get('8')

@@ -76,7 +76,7 @@ test('each recipient learns from channel messages, then answers from its own mem
   const directory = await mkdtemp(join(tmpdir(), 'rainbow-channel-memory-'))
   const key = 'testing-memory-channels'
   let clock = day('03')
-  const { http, service } = createPartnerServer({ apiKey: key, serviceOptions: { inferenceLimits:{role:500,day:1000,event:100,background:500}, dataDirectory: directory,
+  const { http, service } = createPartnerServer({ apiKey: key, serviceOptions: { dataDirectory: directory,
     modelDirectory: join(directory, 'empty-model-directory'), clock: () => clock,
     locate: () => '/fixture/runtime', readCatalog: async () => ({ models: [{ id: 'fixture', label: 'fixture', efforts: [] }] }), run: model } })
   http.listen(0, '127.0.0.1')

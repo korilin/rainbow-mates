@@ -7,13 +7,13 @@ import { CompanionCore } from '../partner-server/companion/core.mjs'
 import { Inference } from '../partner-server/inference.mjs'
 import { LifeScheduler } from '../partner-server/companion/life.mjs'
 
-function fixture(t,limits={},execute=async()=>({text:'ok'})) {
+function fixture(t,execute=async()=>({text:'ok'})) {
   let now=Date.parse('2026-12-03T10:00Z'),core,gate,calls=0
   const directory=mkdtempSync(join(tmpdir(),'rainbow-inference-'))
   const open=()=>{
     core?.close()
     core=new CompanionCore({filename:join(directory,'test.db'),clock:()=>now})
-    gate=new Inference(core,options=>{calls++;return execute(options)},limits)
+    gate=new Inference(core,options=>{calls++;return execute(options)})
   }
   open()
   t.after(()=>{core.close();rmSync(directory,{recursive:true,force:true})})
@@ -23,21 +23,24 @@ function fixture(t,limits={},execute=async()=>({text:'ok'})) {
 }
 const stopped={code:'INFERENCE_STOPPED'}
 
-test('reserve before concurrent dispatch, persist day and month limits without saving prompts',async t=>{
-  const w=fixture(t,{day:2,month:3})
-  const results=await Promise.allSettled([w.run(),w.run(),w.run()])
-  assert.deepEqual(results.map(r=>r.status),['fulfilled','fulfilled','rejected'])
+test('dispatch counts survive restart and day rollover without blocking calls or storing prompts',async t=>{
+  const w=fixture(t)
+  w.core.transaction(()=>{
+    for(let i=0;i<960;i++) w.core.run("INSERT INTO inference_log(day,role,provider,purpose,background) VALUES(?,'fish','deepseek','chat',0)",w.gate.day())
+  })
   w.open()
-  await assert.rejects(w.run(),stopped)
+  assert.equal(w.gate.suspended('deepseek'),false)
+  await Promise.all([w.run(),w.run(),w.run()])
+  assert.equal(w.gate.status().usage[0].n,963)
   w.advance()
   await w.run()
-  await assert.rejects(w.run(),stopped)
-  assert.equal(w.calls,3)
-  assert.equal(w.gate.status().monthCount,3)
+  assert.equal(w.gate.status().usage[0].n,1)
+  assert.equal(w.gate.status().monthCount,964)
+  assert.ok(!('limits' in w.gate.status()))
   assert.ok(!JSON.stringify(w.core.rows('SELECT * FROM inference_log')).includes('你好'))
 })
-test('a billing failure stops this runtime across restarts; explicit resume keeps the debit',async t=>{
-  const w=fixture(t,{},async()=>{if (!w.ready) throw Error('HTTP 402')})
+test('a billing failure stops this runtime across restarts; explicit resume keeps usage history',async t=>{
+  const w=fixture(t,async()=>{if (!w.ready) throw Error('HTTP 402')})
   await assert.rejects(w.run(),stopped)
   w.open()
   w.ready=true
@@ -48,17 +51,15 @@ test('a billing failure stops this runtime across restarts; explicit resume keep
   assert.equal(w.calls,3)
   assert.equal(w.gate.status().monthCount,3)
 })
-test('background, event and role limits are independent and preserve foreground capacity',async t=>{
-  const w=fixture(t,{role:3,event:1,wake:1,background:2})
-  await w.gate.scope({event:'a',wake:true},()=>w.run())
-  await assert.rejects(w.gate.scope({event:'b',wake:true},()=>w.run()),stopped)
+test('wake, topic, event and memory counts are for reporting only',async t=>{
+  const w=fixture(t)
+  await w.gate.scope({event:'a',wake:true,peerTopic:'room:post'},async()=>{
+    for(let i=0;i<40;i++) await w.run()
+  })
   await w.run('fish','extract')
-  await assert.rejects(w.run('dragon','organize'),stopped)
-  await assert.rejects(w.gate.scope({event:'a'},()=>w.run()),stopped)
-  await w.run()
-  await assert.rejects(w.run(),stopped)
-  await w.run('dragon')
-  assert.equal(w.calls,4)
+  await w.run('fish','organize')
+  assert.equal(w.core.one("SELECT count(*) n FROM inference_log WHERE background=1 AND purpose='wake' AND peer_topic='room:post' AND event='a'").n,40)
+  assert.equal(w.calls,42)
 })
 test('disabled initiative and quiet hours create no background thoughts',t=>{
   const {core}=fixture(t)
@@ -70,14 +71,15 @@ test('disabled initiative and quiet hours create no background thoughts',t=>{
   assert.equal(core.one('SELECT count(*) n FROM life_clock').n,0)
 })
 
-test('peer discussion has its own ceiling and cannot spend the next human turn',async t=>{
-  const w=fixture(t,{peerTopic:1})
-  const peer=()=>w.gate.scope({peerTopic:'room-A:post-1'},()=>w.run())
-  await peer()
+test('manual pause survives restart and resume permits dispatch',async t=>{
+  const w=fixture(t)
+  w.gate.setPaused(true)
   w.open()
-  await assert.rejects(peer(),stopped)
+  await assert.rejects(w.run(),{code:'WAITING_WORKER'})
+  assert.equal(w.gate.status().monthCount,0)
+  w.gate.setPaused(false)
   await w.run()
-  assert.equal(w.calls,2)
+  assert.equal(w.calls,1)
 })
 
 test('lookup reuse depends on the exact owner and evidence; a tool miss cannot start inference',async()=>{

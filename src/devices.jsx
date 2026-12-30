@@ -60,7 +60,7 @@ export function DevicePanel({partner,onError}) {
           setConfirm({name:'inferencePolicy',payload:{paused:false},title:'启用后，待处理消息和记忆整理会使用已登录的模型账户，可能产生费用。确认启用'}) :
           run('inferencePolicy',{paused:true})}>{partner.inference.paused?'启用角色推理':'暂停新调用'}</button>
       </div>
-      <p className="dialog-note">今日已启动 {partner.inference.usage.reduce((n,row)=>n+row.n,0)} / {partner.inference.limits.day} 次 · 单次任务可能多次请求模型。暂停不终止正在执行的任务。</p>
+      <p className="dialog-note">今日（UTC）已启动 {partner.inference.usage.reduce((n,row)=>n+row.n,0)} 次 · 单次任务可能多次请求模型。暂停不终止正在执行的任务。</p>
     </div>}
     <div className="partner-actions">
       <small>在其他设备上登录同一 GitHub 账号即可同步。</small>

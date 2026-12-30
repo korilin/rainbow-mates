@@ -9,7 +9,7 @@ import {restoreBackup} from '../partner-server/backup.mjs'
 
 test('paired attachments validate content, reject revoked agents and survive encrypted restore',async t=>{
   const root=mkdtempSync(join(tmpdir(),'rainbow-cloud-'))
-  const {http,fleet}=createPartnerServer({apiKey:'test-master',cloud:true,serviceOptions:{dataDirectory:root,inferenceLimits:{day:0}}})
+  const {http,fleet}=createPartnerServer({apiKey:'test-master',cloud:true,serviceOptions:{dataDirectory:root}})
   await new Promise(resolve=>http.listen(0,'127.0.0.1',resolve))
   t.after(async()=>{await new Promise(resolve=>http.close(resolve));rmSync(root,{recursive:true})})
   const base='http://127.0.0.1:'+http.address().port

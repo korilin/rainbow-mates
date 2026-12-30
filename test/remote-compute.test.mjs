@@ -32,7 +32,7 @@ async function fixture(t, options={}) {
   t.after(async()=>{service.close();await rm(dataDirectory,{recursive:true,force:true})})
   return {service,remote,role}
 }
-test('offline or disabled jobs wait without quota, native sessions do not migrate',async t=>{
+test('offline or disabled jobs wait without logging a dispatch, native sessions do not migrate',async t=>{
   const {service,remote,role}=await fixture(t)
   const runtime=await service.runtime(role,'device:book:repo')
   assert.equal(runtime.deviceId,'book')
@@ -47,7 +47,8 @@ test('offline or disabled jobs wait without quota, native sessions do not migrat
   assert.equal(service.state().roles[0].status,'waiting_worker')
   await assert.rejects(service.runtime(role),{code:'WAITING_WORKER'})
   assert.equal(service.inference.status().monthCount,0)
-  const disabled=await fixture(t,{inferenceLimits:{day:0}})
+  const disabled=await fixture(t)
+  disabled.service.inference.setPaused(true)
   assert.equal(disabled.service.state().roles[0].status,'waiting_worker')
 })
 

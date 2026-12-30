@@ -26,7 +26,7 @@ async function fixture(t, decide, { roster = members, memory = false, execute = 
   const directory = await mkdtemp(join(tmpdir(), 'rainbow-composed-'))
   let server, now = start
   async function open() {
-    server = createPartnerServer({apiKey:'fixture', serviceOptions:{inferenceLimits:{day:2000,month:4000,role:1000,wake:100,background:500,event:100,peerTopic:1500},
+    server = createPartnerServer({apiKey:'fixture', serviceOptions:{
       dataDirectory:directory, workspaceRoot:directory, allowWrite:true, clock:() => now,
       ...(memory ? {modelDirectory:join(directory, 'empty-model-directory')} : {createMemory:null}),
       locate:() => '/fixture/runtime', readCatalog:async () => ({models:[{id:'fixture', efforts:[]}]}),

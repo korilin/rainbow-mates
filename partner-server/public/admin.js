@@ -137,9 +137,9 @@ function editRole(role) {
 
 function renderRuntime(runtimes = [], memory, inference) {
   const host=element('runtime-status')
-  const quota=element('quota')
+  const inferenceUsage=element('inferenceUsage')
   host.replaceChildren()
-  quota.replaceChildren()
+  inferenceUsage.replaceChildren()
   const create=(tag,text)=>{
     const node=document.createElement(tag)
     node.textContent=text
@@ -164,20 +164,14 @@ function renderRuntime(runtimes = [], memory, inference) {
   }
   for (const {provider,reason} of inference?.stops ?? []) {
     line(labels[provider] || provider,reason,'warn','解除停用',
-      ()=>mutate('POST','/inference/resume',{provider},'已解除停用，已用额度不变。'))
+      ()=>mutate('POST','/inference/resume',{provider},'已解除停用。'))
   }
   if (inference) {
     const today=inference.usage.reduce((sum,r)=>sum+r.n,0)
-    for (const [label,count,limit] of [['今日',today,inference.limits.day],['本月',inference.monthCount,inference.limits.month]]) {
+    for (const [label,count] of [['今日',today],['本月',inference.monthCount]]) {
       const row=create('div','')
-      const bar=document.createElement('progress')
-      bar.max=limit || 1
-      bar.value=count
-      bar.setAttribute('aria-label',label+'推理启动次数')
-      const value=create('strong',count)
-      value.append(create('small',' / '+limit))
-      row.append(create('span',label),value,bar)
-      quota.append(row)
+      row.append(create('span',label),create('strong',count+' 次'))
+      inferenceUsage.append(row)
     }
   }
   const health=element('health')

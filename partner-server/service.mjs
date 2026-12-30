@@ -68,7 +68,7 @@ function effortError(model, effort) {
 }
 
 export class PartnerService {
-  constructor({ inferenceLimits=JSON.parse(process.env.RAINBOW_INFERENCE_LIMITS || "{}"), dataDirectory = defaultDataDirectory(), workspaceRoot, allowWrite = false, modelDirectory = cachedModel(),
+  constructor({ dataDirectory = defaultDataDirectory(), workspaceRoot, allowWrite = false, modelDirectory = cachedModel(),
     remote, locate = findRuntime, readCatalog = readRuntimeCatalog, readSkills = readCodexSkills, run = runRuntime,
     createMemory = options => new RoleMemory(options), clock = Date.now } = {}) {
     const data = resolve(dataDirectory)
@@ -91,7 +91,7 @@ export class PartnerService {
       this.save({ version: 1, id: randomUUID(), roles: structuredClone(rolesOnFirstRun), settings: { codexPath: '', deepseekPath: '' }, sessions: {} })
     }
     this.companion = new CompanionCore({ filename: join(data, 'social.sqlite'), clock })
-    this.inference = new Inference(this.companion,remote ? options => runRemote(remote,options) : run,inferenceLimits,remote)
+    this.inference = new Inference(this.companion,remote ? options => runRemote(remote,options) : run,remote)
     this.clock = clock
     this.brain = new CognitiveBrain(this.companion)
     this.deliberation = new Deliberation(this)
@@ -230,7 +230,7 @@ export class PartnerService {
     if (!this.remote) return false
     const role = this.roles().find(r=>r.id===roleId)
     if (!role) return false
-    return !role.model || this.inference.suspended(role.id,role.type) || !this.workerFor(role,cwd,sessionId)
+    return !role.model || this.inference.suspended(role.type) || !this.workerFor(role,cwd,sessionId)
   }
 
   async catalog(type) {

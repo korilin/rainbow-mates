@@ -151,7 +151,7 @@ test('Agent 仅在认证握手完成后执行归属当前设备的操作，再�
 test('真实云端设备会话 → 两个设备接入 → 客户端访问目标代理 → 重送同一请求和设备撤销', {timeout:8000}, async t=>{
   const {createPartnerServer}=await import('../partner-server/server.mjs')
   const apiKey=randomUUID()
-  const {http,fleet}=createPartnerServer({apiKey,cloud:true,serviceOptions:{dataDirectory:temp(t),inferenceLimits:{day:0}}})
+  const {http,fleet}=createPartnerServer({apiKey,cloud:true,serviceOptions:{dataDirectory:temp(t)}})
   http.listen(0,'127.0.0.1')
   await once(http,'listening')
   t.after(()=>new Promise(done=>http.close(done)))

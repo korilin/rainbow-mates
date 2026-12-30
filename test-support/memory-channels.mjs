@@ -29,7 +29,7 @@ export async function channels(t,model,clock=()=>at) {
   const directory = await mkdtemp(join(tmpdir(),'rainbow-multi-target-'))
   const apiKey='coordinate-api-key'
   async function start() {
-    const server=createPartnerServer({apiKey, serviceOptions:{inferenceLimits:{day:2000,month:4000,role:1000,wake:100,background:500,event:100,promptBytes:2000000},dataDirectory:directory,clock,
+    const server=createPartnerServer({apiKey, serviceOptions:{dataDirectory:directory,clock,
       createMemory:options=>new RoleMemory({...options,tickMs:0,encoder:{encode:async()=>{throw new Error('offline')},close(){}}}),
       locate:()=>'/fixture',readCatalog:async()=>({models:[{id:'fixture',label:'fixture',efforts:[]}]}),run:model}})
     server.http.listen(0,'127.0.0.1')
